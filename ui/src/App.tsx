@@ -173,6 +173,7 @@ export function App() {
 
   function request(script = text(), chat = false): SpeakRequest {
     const req: SpeakRequest = { text: script, stream: stream(), split: split(), temperature: temperature(), top_k: topK(), top_p: topP() };
+    req.keep_stalled = advanced().keepStalled;
     for (const [key, value] of [["max_new", advanced().maxFrames], ["first_chunk", advanced().firstChunk], ["stream_chunk", advanced().streamChunk]] as const) {
       if (!value.trim()) continue;
       const n = Number(value);

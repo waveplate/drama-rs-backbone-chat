@@ -416,6 +416,11 @@
             "type": "integer",
             "minimum": 1,
             "description": "Frames per audio chunk (first or subsequent). Omitted uses server default."
+          },
+          "keep_stalled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Stream each attempt immediately, retaining stalled attempts. False buffers each sentence until it ends or exhausts its retries."
           }
         }
       },

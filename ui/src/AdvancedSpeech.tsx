@@ -1,13 +1,15 @@
 import { input, sectionLabel } from "./styles";
+import { Toggle } from "./ui";
 
 export interface AdvancedSpeechSettings {
   maxFrames: string;
   firstChunk: string;
   streamChunk: string;
   bufferSeconds: string;
+  keepStalled: boolean;
 }
 
-export const DEFAULT_ADVANCED: AdvancedSpeechSettings = { maxFrames: "", firstChunk: "", streamChunk: "", bufferSeconds: "" };
+export const DEFAULT_ADVANCED: AdvancedSpeechSettings = { maxFrames: "", firstChunk: "", streamChunk: "", bufferSeconds: "", keepStalled: true };
 
 export function AdvancedSpeech(props: { value: AdvancedSpeechSettings; onChange: (value: AdvancedSpeechSettings) => void }) {
   const update = <K extends keyof AdvancedSpeechSettings>(key: K, value: AdvancedSpeechSettings[K]) => props.onChange({ ...props.value, [key]: value });
@@ -34,6 +36,7 @@ export function AdvancedSpeech(props: { value: AdvancedSpeechSettings; onChange:
         <input class={input} type="number" min="0" step="0.1" value={props.value.bufferSeconds} placeholder="Automatic" onInput={(e) => update("bufferSeconds", e.currentTarget.value)} />
         <span class="mt-1 block text-xs text-ink-500">Blank adapts to generation speed. Zero starts immediately; a larger buffer helps avoid gaps.</span>
       </label>
+      <Toggle label="Keep stalled attempts" hint="Play chunks immediately, including any attempt that needs a retry. Disable to hold each sentence until it finishes cleanly." checked={props.value.keepStalled} onChange={(v) => update("keepStalled", v)} />
     </details>
   );
 }

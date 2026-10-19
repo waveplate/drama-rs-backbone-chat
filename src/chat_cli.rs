@@ -63,7 +63,7 @@ pub(crate) struct Command {
 }
 
 impl Command {
-    pub(crate) fn run(mut self) -> Result<()> {
+    pub(crate) fn run(self) -> Result<()> {
         let mut options = Options { thinking: self.thinking, keep_reasoning: self.keep_reasoning,
             keep_last_messages: self.keep_last_messages, context_tokens: self.context_tokens,
             overflow: self.context_overflow, max_tokens: self.max_tokens, temperature: self.text_temperature,
@@ -73,6 +73,7 @@ impl Command {
         anyhow::ensure!(self.max_audio_frames > 0, "max-audio-frames must be positive");
         let resolved = self.common.resolve_chat()?;
         let mut tts = tts::Tts::load_resolved(&resolved, self.common.max_len, self.common.chunk, true)?;
+        tts.engine.reuse_voice = !self.common.no_voice_reuse;
         let refs = if let Some(path) = &self.ref_wav {
             vec![tts.reference(path, self.ref_text.as_deref().unwrap())?]
         } else { Vec::new() };
@@ -134,7 +135,7 @@ impl Command {
                         let p = self.out_dir.join(format!("reply-{audio_index:04}.wav")); audio_index += 1;
                         if !p.exists() { break p; }
                     };
-                    let opts = tts::SpeakOpts { params: self.common.params(), max_new: self.max_audio_frames, first_chunk: 4, chunk: 16, split: true };
+                    let opts = tts::SpeakOpts { params: self.common.params(), max_new: self.max_audio_frames, first_chunk: 4, chunk: 16, split: true, keep_stalled: true };
                     let mut player = if self.play { Some(tts::Player::new()?) } else { None };
                     let spoken = tts.speak(&reply.speech_text, &refs, &opts, |chunk| {
                         if let Some(p) = player.as_mut() { p.write(chunk)?; } Ok(())

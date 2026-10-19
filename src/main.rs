@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use drama::engine::{Engine, SampleParams};
-use drama::{codec, gpu, model, tts};
+use drama::{codec, gpu, tts};
 
 #[cfg(not(feature = "mlx"))]
 mod chat_cli;
@@ -29,6 +29,8 @@ enum Experts {
     Fp8Vram,
     #[cfg_attr(feature = "mlx", value(hide = true))]
     Fp8Ram,
+    #[cfg_attr(feature = "mlx", value(hide = true))]
+    Q4Ram,
 }
 
 impl From<Experts> for drama::download::Want {
@@ -39,6 +41,7 @@ impl From<Experts> for drama::download::Want {
             Experts::Fp8 => Self::Fp8,
             Experts::Fp8Vram => Self::Fp8Vram,
             Experts::Fp8Ram => Self::Fp8Ram,
+            Experts::Q4Ram => Self::Q4,
         }
     }
 }
@@ -54,7 +57,9 @@ struct Common {
     model: Option<PathBuf>,
     /// Routed experts. `auto` (default): original FP8 when the checkpoint is found and fits, else int4. `fp8`: original
     /// FP8, as many layers in VRAM as fit and the rest in pinned host RAM (read over PCIe). `fp8-vram`: all in VRAM
-    /// (~35 GB card). `fp8-ram`: all in host RAM (~32 GB). `q4`: converted int4 on the GPU, ~8x faster
+    /// (~35 GB card). `fp8-ram`: all in host RAM (~32 GB). `q4`: converted int4 on the GPU, ~8x faster. `q4-ram`: converted
+    /// int4 in page-locked host RAM with a VRAM cache of the experts in use (the card's free VRAM or --vram-gb); `auto`
+    /// takes it when int4 does not fit
     #[cfg_attr(feature = "mlx", arg(help = "Routed experts: auto and q4 use converted int4 weights on Apple Silicon"))]
     #[arg(long, value_enum, default_value_t = Experts::Auto)]
     experts: Experts,
@@ -85,39 +90,76 @@ struct Common {
     top_p: f32,
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Most VRAM to take, in GiB (0 = what is free less an automatic margin). When the whole model does not fit, the routed experts
+    /// stay in RAM and a VRAM cache of the ones in use takes the rest of the limit: less VRAM, slower decoding.
+    #[arg(long, default_value_t = 0.0)]
+    vram_gb: f64,
+    /// Prefill every prompt whole instead of starting from the saved state of its voice part (A/B tests)
+    #[arg(long)]
+    no_voice_reuse: bool,
 }
 
 impl Common {
     /// Find the model directories and choose the experts.
     fn resolve(&self) -> Result<drama::download::Resolved> {
+        self.resolve_with_chat(false)
+    }
+
+    fn resolve_chat(&self) -> Result<drama::download::Resolved> {
+        self.resolve_with_chat(true)
+    }
+
+    fn resolve_with_chat(&self, chat: bool) -> Result<drama::download::Resolved> {
+        anyhow::ensure!(self.vram_gb.is_finite() && self.vram_gb >= 0.0, "--vram-gb must be finite and nonnegative");
         #[cfg(feature = "mlx")]
         anyhow::ensure!(matches!(self.experts, Experts::Auto | Experts::Q4) && self.fp8_vram_layers.is_none() && self.fp8_model.is_none(),
             "Apple Silicon uses converted int4 experts: select --experts q4; FP8 placement is available with the CUDA build");
         let choice = drama::download::Choice {
             want: self.experts.into(),
             vram_layers: self.fp8_vram_layers,
-            reserve_bytes: (self.vram_reserve_gb * (1u64 << 30) as f64) as u64,
+            reserve_bytes: ((self.vram_reserve_gb + if chat { 1.0 } else { 0.0 }) * (1u64 << 30) as f64) as u64,
         };
-        let r = drama::download::resolve(self.model.as_deref(), self.fp8_model.as_deref(), choice)?;
+        let mut r = drama::download::resolve(self.model.as_deref(), self.fp8_model.as_deref(), choice)?;
+        if chat {
+            anyhow::ensure!(r.original.is_some(),
+                "text replies need DRAMA's original text head; pass --model or --original pointing to the original DRAMA checkpoint");
+        }
+        r.experts = self.placed(&r, chat)?;
+        if matches!(r.experts, drama::model::ExpertMode::Q4Ram { .. }) {
+            r.summary = "int4 experts in RAM with a shared VRAM cache".into();
+        }
         eprintln!("experts: {} (dense weights from {})", r.summary, r.dir.display());
         Ok(r)
     }
     fn params(&self) -> SampleParams {
         SampleParams { temperature: self.temperature, top_k: self.top_k, top_p: self.top_p, pad: 0, seed: self.seed }
     }
-    fn resolve_chat(&mut self) -> Result<drama::download::Resolved> {
-        // Account for the full text head before the normal FP8 expert placement.
-        self.vram_reserve_gb += 1.0;
-        let resolved = self.resolve()?;
-        anyhow::ensure!(resolved.original.is_some(),
-            "text replies need DRAMA's original text head; pass --model or --original pointing to the original DRAMA checkpoint");
-        Ok(resolved)
+    fn vram_limit(&self) -> usize {
+        (self.vram_gb * (1u64 << 30) as f64) as usize
+    }
+    /// The int4 experts in RAM for `q4-ram`, and for `auto` when int4 does not fit the card or --vram-gb.
+    fn placed(&self, r: &drama::download::Resolved, chat: bool) -> Result<drama::model::ExpertMode> {
+        #[cfg(feature = "mlx")]
+        let _ = chat;
+        use drama::model::ExpertMode;
+        match (&r.experts, self.experts) {
+            #[cfg(not(feature = "mlx"))]
+            (ExpertMode::Q4, Experts::Q4Ram) => Ok(ExpertMode::Q4Ram { vram_limit: self.vram_limit() }),
+            #[cfg(not(feature = "mlx"))]
+            (ExpertMode::Q4, Experts::Auto) => tts::Tts::fitting_with_extra(&r.dir, self.vram_limit(), if chat { 1 << 30 } else { 0 }),
+            (e, _) => Ok(e.clone()),
+        }
     }
     fn engine(&self) -> Result<Engine> {
-        let st = gpu::Stream::new()?;
         let r = self.resolve()?;
-        let model = model::Model::load_with(&r.dir, &st, &r.experts)?;
-        let engine = Engine::new(model, self.max_len, self.chunk)?;
+        let experts = r.experts.clone();
+        let engine = if matches!(experts, drama::model::ExpertMode::Q4Ram { .. }) {
+            tts::Tts::load_with(&r.dir, self.max_len, self.chunk, &experts)?.engine
+        } else {
+            let st = gpu::Stream::new()?;
+            let model = drama::model::Model::load_with(&r.dir, &st, &experts)?;
+            Engine::new(model, self.max_len, self.chunk)?
+        };
         let (free, total) = gpu::mem_info()?;
         eprintln!("GPU memory: {:.2} GiB used of {:.2} GiB", (total - free) as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64);
         Ok(engine)
@@ -237,6 +279,17 @@ enum Cmd {
     },
 }
 
+fn print_cache_stats(engine: &Engine) -> Result<()> {
+    #[cfg(feature = "mlx")]
+    let _ = engine;
+    #[cfg(not(feature = "mlx"))]
+    if let Some((hits, misses)) = engine.cache_stats()? {
+        let all = (hits + misses).max(1);
+        eprintln!("expert cache: {:.1}% of {all} expert reads hit, {misses} copied from RAM", 100.0 * hits as f64 / all as f64);
+    }
+    Ok(())
+}
+
 fn codec_file(p: Option<PathBuf>) -> Result<PathBuf> {
     match p {
         Some(p) => Ok(p),
@@ -268,6 +321,8 @@ fn main() -> Result<()> {
             let t_load = Instant::now();
             let r = common.resolve()?;
             let mut tts = tts::Tts::load_resolved(&r, common.max_len, common.chunk, false)?;
+            #[cfg(not(feature = "mlx"))]
+            { tts.engine.reuse_voice = !common.no_voice_reuse; }
             let (free, total) = gpu::mem_info()?;
             eprintln!(
                 "ready in {:.1}s, GPU memory {:.2} / {:.2} GiB",
@@ -282,7 +337,7 @@ fn main() -> Result<()> {
                 eprintln!("reference {}: {} frames in {:.0} ms", wav.display(), r.codes[0].len(), t1.elapsed().as_secs_f64() * 1e3);
                 refs.push(r);
             }
-            let opts = tts::SpeakOpts { params: common.params(), max_new, first_chunk, chunk: stream_chunk, split: !no_split };
+            let opts = tts::SpeakOpts { params: common.params(), max_new, first_chunk, chunk: stream_chunk, split: !no_split, keep_stalled: true };
             let mut player = if play { Some(tts::Player::new()?) } else { None };
             let lines: Box<dyn Iterator<Item = String>> = match text {
                 Some(t) if !interactive => Box::new(std::iter::once(t)),
@@ -307,6 +362,7 @@ fn main() -> Result<()> {
                     audio_s / spoken.elapsed.as_secs_f64(),
                     spoken.first_audio.map(|d| d.as_secs_f64() * 1e3).unwrap_or(f64::NAN),
                 );
+                print_cache_stats(&tts.engine)?;
                 if let Some(path) = &out {
                     let path = if interactive { path.with_file_name(format!("{}-{n}.wav", path.file_stem().unwrap().to_string_lossy())) } else { path.clone() };
                     codec::write_wav(&path, &spoken.audio)?;
@@ -329,15 +385,20 @@ fn main() -> Result<()> {
         }
         #[cfg(not(feature = "mlx"))]
         Cmd::Chat(command) => command.run()?,
-        Cmd::Serve { mut common, chat, addr, voice, max_new, first_chunk, stream_chunk, no_split } => {
+        Cmd::Serve { common, chat, addr, voice, max_new, first_chunk, stream_chunk, no_split } => {
             #[cfg(feature = "mlx")]
             anyhow::ensure!(!chat, "local text chat currently requires the CUDA backend");
             let defaults = drama::serve::Defaults { params: common.params(), max_new, first_chunk, chunk: stream_chunk, split: !no_split };
             let r = if chat { common.resolve_chat()? } else { common.resolve()? };
             let (max_len, chunk) = (common.max_len, common.chunk);
+            #[cfg(not(feature = "mlx"))]
+            let reuse_voice = !common.no_voice_reuse;
             let load = move || -> Result<_> {
                 let t = Instant::now();
-                let tts = tts::Tts::load_resolved(&r, max_len, chunk, chat)?;
+                #[allow(unused_mut)]
+                let mut tts = tts::Tts::load_resolved(&r, max_len, chunk, chat)?;
+                #[cfg(not(feature = "mlx"))]
+                { tts.engine.reuse_voice = reuse_voice; }
                 let mut voices = std::collections::HashMap::new();
                 for v in &voice {
                     let mut it = v.splitn(3, '=');
@@ -415,6 +476,7 @@ fn main() -> Result<()> {
             }
             let per = t0.elapsed().as_secs_f64() / steps as f64;
             eprintln!("decode: {:.2} ms/frame, {:.1} frames/s, {:.1}x real time", per * 1e3, 1.0 / per, 1.0 / per / 21.533);
+            print_cache_stats(&engine)?;
         }
     }
     Ok(())

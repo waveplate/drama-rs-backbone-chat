@@ -68,6 +68,7 @@ struct SpeakRequest {
     max_new: Option<usize>,
     first_chunk: Option<usize>,
     stream_chunk: Option<usize>,
+    keep_stalled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +265,7 @@ fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaul
                     first_chunk: req.first_chunk.unwrap_or(d.first_chunk),
                     chunk: req.stream_chunk.unwrap_or(d.chunk),
                     split: req.split.unwrap_or(d.split),
+                    keep_stalled: req.keep_stalled.unwrap_or(true),
                 };
                 let _ = started.send(Ok(()));
                 let sink = |audio: &[f32]| -> Result<()> {

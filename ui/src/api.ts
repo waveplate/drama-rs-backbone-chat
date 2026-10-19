@@ -15,6 +15,7 @@ export interface SpeakRequest {
   max_new?: number;
   first_chunk?: number;
   stream_chunk?: number;
+  keep_stalled?: boolean;
 }
 
 async function check(r: Response): Promise<Response> {
