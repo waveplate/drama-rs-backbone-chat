@@ -1,6 +1,7 @@
 import { Show, createSignal, onSettled } from "solid-js";
 import { addVoice, transcribe, type Info } from "./api";
 import { toWav } from "./audio";
+import { saveVoice, type SavedVoice } from "./voiceStore";
 import { btn, btnGhost, btnPrimary, btnStop, errorBox, input, modal, notice, scrim, sectionLabel, textarea } from "./styles";
 import { ClipPlayer, Icon } from "./ui";
 
@@ -12,7 +13,7 @@ interface Loaded {
 }
 
 /** Modal to register a voice: pick, drop or record a clip, get its transcript (automatically when the server can), name it. */
-export function VoiceDialog(props: { info: Info | null; file: File | null; onClose: () => void; onSaved: (name: string) => void }) {
+export function VoiceDialog(props: { info: Info | null; file: File | null; saved?: SavedVoice; onClose: () => void; onStored: () => void; onSaved: (name: string) => void }) {
   const [name, setName] = createSignal("");
   const [clip, setClip] = createSignal<Loaded | null>(null);
   const [text, setText] = createSignal("");
@@ -24,6 +25,8 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
   let recorder: MediaRecorder | null = null;
   let recTimer = 0;
   let fileInput!: HTMLInputElement;
+  let disposed = false;
+  let recordingStream: MediaStream | null = null;
 
   const canTranscribe = () => !!props.info?.transcription.enabled;
 
@@ -43,6 +46,7 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
     setBusy("decoding");
     try {
       const { wav, seconds, peaks } = await toWav(file);
+      if (disposed) return;
       const old = clip();
       if (old) URL.revokeObjectURL(old.url);
       setClip({ wav, seconds, peaks, url: URL.createObjectURL(wav) });
@@ -65,11 +69,17 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (disposed) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      recordingStream = stream;
       const parts: Blob[] = [];
       recorder = new MediaRecorder(stream);
       recorder.ondataavailable = (e) => parts.push(e.data);
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
+        recordingStream = null;
         clearInterval(recTimer);
         setRecording(false);
         load(new Blob(parts, { type: recorder?.mimeType }));
@@ -86,25 +96,41 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
   async function save() {
     const c = clip();
     if (!c) return;
+    const voiceName = name().trim();
+    const transcript = text().trim();
     setBusy("saving");
     setError("");
+    let stored = false;
     try {
-      await addVoice(name().trim(), c.wav, text().trim());
-      props.onSaved(name().trim());
+      await saveVoice({ name: voiceName, wav: c.wav, transcript, seconds: c.seconds, peaks: c.peaks, updatedAt: Date.now() });
+      stored = true;
+      props.onStored();
+      await addVoice(voiceName, c.wav, transcript);
+      props.onSaved(voiceName);
     } catch (e: any) {
-      setError(e.message);
+      setError(stored ? `Saved in this browser, but could not load the voice on the server: ${e.message ?? e}. You can restore it from the voice library later.` : `Could not save the voice in this browser: ${e.message ?? e}`);
       setBusy("");
     }
   }
 
   onSettled(() => {
-    if (props.file) fromFile(props.file);
+    if (props.saved) {
+      const voice = props.saved;
+      setName(voice.name);
+      setText(voice.transcript);
+      setClip({ wav: voice.wav, seconds: voice.seconds, peaks: voice.peaks, url: URL.createObjectURL(voice.wav) });
+    } else if (props.file) fromFile(props.file);
     const key = (e: KeyboardEvent) => e.key === "Escape" && !busy() && props.onClose();
     window.addEventListener("keydown", key);
     return () => {
+      disposed = true;
       window.removeEventListener("keydown", key);
       clearInterval(recTimer);
-      if (recorder?.state === "recording") recorder.stop();
+      if (recorder) {
+        recorder.onstop = null;
+        if (recorder.state === "recording") recorder.stop();
+      }
+      recordingStream?.getTracks().forEach((t) => t.stop());
       const c = clip();
       if (c) URL.revokeObjectURL(c.url);
     };
@@ -114,13 +140,13 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
 
   return (
     <div class={scrim} onPointerDown={(e) => e.target === e.currentTarget && !busy() && props.onClose()}>
-      <div class={modal} role="dialog" aria-label="New voice">
+      <div class={modal} role="dialog" aria-label={props.saved ? "Saved voice" : "New voice"}>
         <div class="flex items-center justify-between border-b border-ink-750 px-5 py-4">
           <div>
-            <h2 class="text-base font-semibold text-ink-100">New voice</h2>
+            <h2 class="text-base font-semibold text-ink-100">{props.saved ? "Saved voice" : "New voice"}</h2>
             <p class="mt-0.5 text-ink-400">A clean 5–30 second clip of one person speaking.</p>
           </div>
-          <button class={`${btnGhost} !w-[30px] !px-0`} onClick={props.onClose} aria-label="Close">
+          <button class={`${btnGhost} !w-[30px] !px-0`} onClick={props.onClose} disabled={!!busy()} aria-label="Close">
             <Icon name="x" />
           </button>
         </div>
@@ -170,6 +196,8 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
                   <button
                     class={`${btnGhost} !h-[26px] !px-2 !text-xs`}
                     onClick={() => {
+                      const old = clip();
+                      if (old) URL.revokeObjectURL(old.url);
                       setClip(null);
                       setText("");
                     }}
@@ -184,7 +212,7 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
 
           <label class="block">
             <span class={sectionLabel}>Name</span>
-            <input class={input} value={name()} onInput={(e) => setName(e.currentTarget.value)} placeholder="alice" maxlength={40} />
+            <input class={input} value={name()} onInput={(e) => setName(e.currentTarget.value)} placeholder="alice" maxlength={40} disabled={busy() === "saving"} />
           </label>
 
           <div>
@@ -202,7 +230,7 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
               value={text()}
               onInput={(e) => setText(e.currentTarget.value)}
               placeholder={busy() === "transcribing" ? "Transcribing…" : "Exactly what the clip says"}
-              disabled={busy() === "transcribing"}
+              disabled={busy() === "transcribing" || busy() === "saving"}
             />
             <Show when={busy() === "transcribing"}>
               <p class="mt-1.5 text-ink-400">Transcribing with fluid-speech (the first run may download its model)…</p>
@@ -225,6 +253,7 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
           <Show when={error()}>
             <div class={errorBox}>{error()}</div>
           </Show>
+          <p class="text-xs text-ink-400">Save keeps the audio clip and transcript in this browser before loading the voice on the server. You can restore or edit it later from the voice library.</p>
         </div>
 
         <div class="flex items-center justify-end gap-2 border-t border-ink-750 px-5 py-3.5">
@@ -232,7 +261,7 @@ export function VoiceDialog(props: { info: Info | null; file: File | null; onClo
             Cancel
           </button>
           <button class={btnPrimary} onClick={save} disabled={!ready()}>
-            {busy() === "saving" ? "Encoding voice…" : "Save voice"}
+            {busy() === "saving" ? "Saving & loading…" : "Save & load voice"}
           </button>
         </div>
       </div>

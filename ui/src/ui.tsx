@@ -176,6 +176,11 @@ export function Waveform(props: {
 
 let current: HTMLAudioElement | null = null;
 
+export function stopClipPlayback() {
+  current?.pause();
+  current = null;
+}
+
 /** Play/pause button, waveform with a playhead (click to seek) and the time, for one clip. */
 export function ClipPlayer(props: { src: string; peaks: Float32Array; seconds: number; autoplay?: boolean; color?: string }) {
   const [playing, setPlaying] = createSignal(false);
@@ -218,6 +223,7 @@ export function ClipPlayer(props: { src: string; peaks: Float32Array; seconds: n
     return () => {
       cancelAnimationFrame(raf);
       audio?.pause();
+      if (current === audio) current = null;
     };
   });
 

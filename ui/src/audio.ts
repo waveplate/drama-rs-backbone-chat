@@ -66,6 +66,7 @@ export class StreamPlayer {
   private sources = new Set<AudioBufferSourceNode>();
   private at = 0;
   private stopped = false;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   readonly chunks: Uint8Array[] = [];
   samples = 0;
   /** Chunks held back until enough audio is buffered to play through without stalling. */
@@ -84,10 +85,12 @@ export class StreamPlayer {
     private onChunk: (pcm: Int16Array) => void,
     private estSeconds = 0,
     private onStart: () => void = () => {},
+    private bufferSeconds?: number,
   ) {}
 
   /** Audio seconds that must be buffered before starting, given the generation speed measured so far. */
   private needed(): number {
+    if (this.bufferSeconds !== undefined) return this.bufferSeconds;
     const produced = this.samples / SAMPLE_RATE;
     const rate = produced / Math.max(0.05, (performance.now() - this.t0) / 1000);
     const lead = 0.4;
@@ -130,6 +133,9 @@ export class StreamPlayer {
 
   stop() {
     this.stopped = true;
+    this.pending = [];
+    this.at = this.ctx.currentTime;
+    void this.reader?.cancel().catch(() => {});
     for (const s of this.sources) {
       try {
         s.stop();
@@ -140,12 +146,25 @@ export class StreamPlayer {
 
   /** Reads the response to its end; resolves to the whole clip's PCM. */
   async play(res: Response): Promise<Uint8Array> {
+    if (this.stopped) throw new DOMException("Stopped", "AbortError");
     const reader = res.body!.getReader();
+    this.reader = reader;
     this.t0 = performance.now();
     let header = 44;
     let carry: Uint8Array | null = null;
     for (;;) {
-      const { done, value } = await reader.read();
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try {
+        result = await reader.read();
+      } catch (e) {
+        this.reader = null;
+        throw e;
+      }
+      if (this.stopped) {
+        this.reader = null;
+        throw new DOMException("Stopped", "AbortError");
+      }
+      const { done, value } = result;
       if (done) break;
       let buf = value;
       if (header > 0) {
@@ -175,6 +194,7 @@ export class StreamPlayer {
       this.onChunk(pcm);
       this.feed(pcm);
     }
+    this.reader = null;
     this.feed(new Int16Array(), true);
     const pcm = new Uint8Array(this.chunks.reduce((a, c) => a + c.length, 0));
     let o = 0;

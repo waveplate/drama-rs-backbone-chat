@@ -21,7 +21,7 @@ use crate::prompt::{self, Reference};
 pub struct Tts {
     pub engine: Engine,
     pub codec: Codec,
-    tok: Tokenizer,
+    pub(crate) tok: Tokenizer,
 }
 
 pub struct SpeakOpts {
@@ -88,9 +88,33 @@ impl Tts {
 
     /// [`Tts::load`] with the routed experts from `experts` (int4 on the GPU, or the original FP8 in host RAM).
     pub fn load_with(model_dir: &Path, max_len: usize, chunk: usize, experts: &ExpertMode) -> Result<Self> {
+        Self::load_configured(model_dir, max_len, chunk, experts, None)
+    }
+
+    /// Load the resolved DRAMA model for speech, optionally enabling text replies on the same engine.
+    #[cfg(feature = "download")]
+    pub fn load_resolved(model: &crate::download::Resolved, max_len: usize, chunk: usize, chat: bool) -> Result<Self> {
+        let original = if chat {
+            Some(model.original.as_deref().context("text replies need DRAMA's original text head; pass --model or --original pointing to the original DRAMA checkpoint")?)
+        } else { None };
+        Self::load_configured(&model.dir, max_len, chunk, &model.experts, original)
+    }
+
+    #[cfg(not(feature = "mlx"))]
+    pub fn load_chat_with(model_dir: &Path, original: &Path, max_len: usize, chunk: usize, experts: &ExpertMode) -> Result<Self> {
+        Self::load_configured(model_dir, max_len, chunk, experts, Some(original))
+    }
+
+    fn load_configured(model_dir: &Path, max_len: usize, chunk: usize, experts: &ExpertMode, text_checkpoint: Option<&Path>) -> Result<Self> {
+        if max_len < 3 || chunk == 0 || chunk > max_len { anyhow::bail!("require max_len >= 3 and 0 < chunk <= max_len"); }
         let codec = Codec::load(&model_dir.join("codec.safetensors"))?;
         let st = crate::gpu::Stream::new()?;
-        let model = Model::load_with(model_dir, &st, experts)?;
+        #[allow(unused_mut)]
+        let mut model = Model::load_with(model_dir, &st, experts)?;
+        #[cfg(not(feature = "mlx"))]
+        if let Some(original) = text_checkpoint { model.enable_text(original, &st)?; }
+        #[cfg(feature = "mlx")]
+        anyhow::ensure!(text_checkpoint.is_none(), "native text chat currently requires the CUDA backend");
         let engine = Engine::new(model, max_len, chunk)?;
         let tok = Tokenizer::from_file(model_dir.join("tokenizer.json")).map_err(|e| anyhow!("tokenizer: {e}"))?;
         Ok(Self { engine, codec, tok })

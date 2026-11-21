@@ -45,6 +45,9 @@ pub mod model;
 #[path = "mlx/model.rs"]
 pub mod model;
 pub mod prompt;
+pub mod chat;
+#[cfg(not(feature = "mlx"))]
+mod sampling;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod tts;

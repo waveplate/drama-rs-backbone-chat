@@ -143,6 +143,8 @@ pub struct Model {
     pub heads: Q8,
     pub codebook_emb: Dense,
     pub lm_head_cand: Dense,
+    /// Optional full-vocabulary DRAMA head for text chat; backbone weights are shared.
+    pub text_head: Option<Dense>,
     pub cand_table: DevBuf,
     pub final_norm: Dense,
     pub text_inv_freq: Dense,
@@ -365,12 +367,32 @@ impl Model {
             heads,
             codebook_emb,
             lm_head_cand,
+            text_head: None,
             cand_table,
             final_norm,
             text_inv_freq,
             tower_inv_freq,
             embed_tokens,
         })
+    }
+}
+
+impl Model {
+    /// Load the existing untied text head from the original DRAMA checkpoint.
+    /// Call before constructing the engine so its buffers/graphs can be sized.
+    pub fn enable_text(&mut self, original: &Path, stream: &Stream) -> Result<()> {
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(original.join("model.safetensors.index.json"))?)?;
+        let shard = index["weight_map"]["lm_head.weight"].as_str().context("original checkpoint has no lm_head.weight")?;
+        let file = File::open(&original.join(shard))?;
+        let st = file.st()?;
+        let head = st.tensor("lm_head.weight")?;
+        anyhow::ensure!(head.dtype() == safetensors::Dtype::BF16 && head.shape() == self.embed_tokens.shape.as_slice(),
+            "text head must be BF16 and match the full input embedding shape");
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(original.join("config.json"))?)?;
+        anyhow::ensure!(config["eos_token_id"].as_i64() == Some(self.cfg.eos_token_id as i64), "text checkpoint EOS differs from converted model");
+        self.text_head = Some(Dense { buf: DevBuf::from_bytes(head.data(), stream)?, shape: head.shape().to_vec() });
+        stream.sync()?;
+        Ok(())
     }
 }
 

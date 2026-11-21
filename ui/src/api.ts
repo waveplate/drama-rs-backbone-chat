@@ -13,6 +13,8 @@ export interface SpeakRequest {
   seed?: number;
   split?: boolean;
   max_new?: number;
+  first_chunk?: number;
+  stream_chunk?: number;
 }
 
 async function check(r: Response): Promise<Response> {
@@ -21,6 +23,7 @@ async function check(r: Response): Promise<Response> {
 }
 
 export interface Info {
+  chat?: { enabled: boolean; context_tokens: number };
   version: string;
   sample_rate: number;
   transcription: { enabled: boolean; binary: string | null; install_url: string };

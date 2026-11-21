@@ -2,11 +2,15 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack }
 import { info as fetchInfo, listVoices, speak, type Info, type SpeakRequest } from "./api";
 import { StreamPlayer, fmtTime, peaksOf, wavBlob } from "./audio";
 import { VoiceDialog } from "./VoiceDialog";
+import { ChatPanel } from "./ChatPanel";
+import { AdvancedSpeech, DEFAULT_ADVANCED, type AdvancedSpeechSettings } from "./AdvancedSpeech";
+import { SavedVoices } from "./SavedVoices";
+import { savedVoices, type SavedVoice } from "./voiceStore";
 import {
   btn, btnGhost, btnIcon, btnLg, btnPrimary, btnSm, btnSmIcon, btnStop, chipBtn, dot, editorBack, editorInput, errorBox, input, kbd,
   panel, panelHead, panelTitle, sectionLabel, select, take, tokSpk, tokTag,
 } from "./styles";
-import { ClipPlayer, Icon, Logo, Slider, Toggle, Waveform, speakerColor, voiceColor } from "./ui";
+import { ClipPlayer, Icon, Logo, Slider, Toggle, Waveform, speakerColor, stopClipPlayback, voiceColor } from "./ui";
 
 interface Take {
   id: number;
@@ -35,6 +39,7 @@ interface Saved {
   seed: string;
   stream: boolean;
   split: boolean;
+  advanced: AdvancedSpeechSettings;
 }
 
 function loadSaved(): Partial<Saved> {
@@ -64,6 +69,8 @@ function tokens(t: string): { t: string; kind?: "spk" | "tag"; n?: number }[] {
 export function App() {
   const saved = loadSaved();
   const [voices, setVoices] = createSignal<string[]>([]);
+  const [storedVoices, setStoredVoices] = createSignal<SavedVoice[]>([]);
+  const [libraryError, setLibraryError] = createSignal("");
   const [info, setInfo] = createSignal<Info | null>(null);
   const [online, setOnline] = createSignal(true);
   const [text, setText] = createSignal(saved.text ?? DEFAULT_TEXT);
@@ -75,14 +82,17 @@ export function App() {
   const [topK, setTopK] = createSignal(saved.topK ?? 30);
   const [topP, setTopP] = createSignal(saved.topP ?? 0.9);
   const [seed, setSeed] = createSignal(saved.seed ?? "");
+  const [advanced, setAdvanced] = createSignal<AdvancedSpeechSettings>({ ...DEFAULT_ADVANCED, ...saved.advanced });
   const [busy, setBusy] = createSignal<"" | "waiting" | "buffering" | "streaming" | "rendering">("");
   const [elapsed, setElapsed] = createSignal(0);
   const [error, setError] = createSignal("");
   const [takes, setTakes] = createSignal<Take[]>([]);
   const [live, setLive] = createSignal<Float32Array>(new Float32Array());
   const [liveSecs, setLiveSecs] = createSignal(0);
-  const [dialog, setDialog] = createSignal<{ file: File | null } | null>(null);
+  const [dialog, setDialog] = createSignal<{ file: File | null; saved?: SavedVoice } | null>(null);
   const [dragOver, setDragOver] = createSignal(false);
+  const [view, setView] = createSignal<"script" | "chat">("script");
+  const [chatBusy, setChatBusy] = createSignal(false);
 
   let abort: AbortController | null = null;
   let player: StreamPlayer | null = null;
@@ -104,9 +114,17 @@ export function App() {
     fetchInfo()
       .then(setInfo)
       .catch(() => {});
+  const refreshSaved = async () => {
+    try {
+      setStoredVoices(await savedVoices());
+      setLibraryError("");
+    } catch (e: any) {
+      setLibraryError(`Could not open saved voices: ${e.message ?? e}`);
+    }
+  };
 
   createEffect(
-    () => JSON.stringify({ text: text(), voice: voice(), cast: cast(), temperature: temperature(), topK: topK(), topP: topP(), seed: seed(), stream: stream(), split: split() }),
+    () => JSON.stringify({ text: text(), voice: voice(), cast: cast(), temperature: temperature(), topK: topK(), topP: topP(), seed: seed(), stream: stream(), split: split(), advanced: advanced() }),
     (json) => {
       try {
         localStorage.setItem(STORE, json);
@@ -117,31 +135,52 @@ export function App() {
   onSettled(() => {
     refresh();
     refreshInfo();
+    refreshSaved();
     const ping = () =>
       fetch("/health")
-        .then((r) => setOnline(r.ok))
+        .then((r) => {
+          const wasOffline = !online();
+          setOnline(r.ok);
+          if (r.ok && (wasOffline || (!busy() && !chatBusy() && !dialog()))) {
+            refresh();
+            if (wasOffline || !info()) refreshInfo();
+          }
+        })
         .catch(() => setOnline(false));
     const timer = setInterval(ping, 8000);
     const key = (e: KeyboardEvent) => {
-      if (dialog()) return;
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        if (!busy()) generate();
-      } else if (e.key === "Escape" && busy()) {
+      // Playback may outlast generation, and previews can play while a voice dialog is open.
+      if (e.key === "Escape") {
         stopAll();
+        return;
+      }
+      if (dialog() || e.defaultPrevented) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        if (view() === "chat") return;
+        e.preventDefault();
+        if (!busy() && !chatBusy()) generate();
       }
     };
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
       window.removeEventListener("keydown", key);
+      stopAll();
+      void ctx?.close().catch(() => {});
+      takes().forEach((t) => URL.revokeObjectURL(t.url));
     };
   });
 
-  function request(): SpeakRequest {
-    const req: SpeakRequest = { text: text(), stream: stream(), split: split(), temperature: temperature(), top_k: topK(), top_p: topP() };
+  function request(script = text(), chat = false): SpeakRequest {
+    const req: SpeakRequest = { text: script, stream: stream(), split: split(), temperature: temperature(), top_k: topK(), top_p: topP() };
+    for (const [key, value] of [["max_new", advanced().maxFrames], ["first_chunk", advanced().firstChunk], ["stream_chunk", advanced().streamChunk]] as const) {
+      if (!value.trim()) continue;
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${key} must be a positive whole number, or blank for the server default.`);
+      req[key] = n;
+    }
     if (seed().trim() !== "") req.seed = Number(seed());
-    const tags = speakers();
+    const tags = chat ? [] : speakersIn(script);
     if (tags.length) {
       const map: Record<string, string> = {};
       for (const n of tags) if (cast()[n]) map[String(n)] = cast()[n];
@@ -156,18 +195,38 @@ export function App() {
   function stopAll() {
     abort?.abort();
     player?.stop();
+    stopClipPlayback();
+  }
+
+  function preparePlayback() {
+    ctx ??= new AudioContext({ sampleRate: 44100 });
+    void ctx.resume().catch(() => {});
   }
 
   async function generate() {
     if (busy()) return stopAll();
-    if (!text().trim()) return;
+    if (chatBusy() || !text().trim()) return;
     setError("");
-    setBusy(stream() ? "waiting" : "rendering");
+    if (stream()) preparePlayback();
+    try {
+      await synthesize(request());
+    } catch (e: any) {
+      if (e.name !== "AbortError") setError(e.message ?? String(e));
+    }
+  }
+
+  async function synthesize(req: SpeakRequest, chat = false) {
+    if (busy()) throw new Error("Speech generation is already in progress.");
+    const bufferSeconds = advanced().bufferSeconds.trim() ? Number(advanced().bufferSeconds) : undefined;
+    if (bufferSeconds !== undefined && (!Number.isFinite(bufferSeconds) || bufferSeconds < 0)) throw new Error("Playback buffer must be zero or a positive number of seconds.");
+    player?.stop();
+    player = null;
+    stopClipPlayback();
+    setBusy(req.stream ? "waiting" : "rendering");
     setLive(new Float32Array());
     setLiveSecs(0);
     setElapsed(0);
     abort = new AbortController();
-    const req = request();
     const t0 = performance.now();
     const timer = setInterval(() => setElapsed((performance.now() - t0) / 1000), 100);
     const bins: number[] = [];
@@ -177,9 +236,11 @@ export function App() {
     let partial = false;
     try {
       const res = await speak(req, abort.signal);
+      if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
       if (req.stream) {
         ctx ??= new AudioContext({ sampleRate: 44100 });
         await ctx.resume();
+        if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
         player = new StreamPlayer(ctx, (chunk) => {
           if (busy() === "waiting") setBusy("buffering");
           const all = new Int16Array(carry.length + chunk.length);
@@ -194,7 +255,7 @@ export function App() {
           carry = all.slice(i);
           setLive(Float32Array.from(bins));
           setLiveSecs(player!.samples / 44100);
-        }, Math.max(2, chars() / 14), () => setBusy("streaming"));
+        }, Math.max(2, req.text.replace(/<\|speaker:\d+\|>/g, "").length / 14), () => setBusy("streaming"), bufferSeconds);
         try {
           pcm = await player.play(res);
         } catch (e: any) {
@@ -209,6 +270,14 @@ export function App() {
         }
       } else {
         pcm = new Uint8Array(await res.arrayBuffer()).subarray(44);
+        if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
+        if (chat && pcm.length) {
+          ctx ??= new AudioContext({ sampleRate: 44100 });
+          await ctx.resume();
+          if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
+          player = new StreamPlayer(ctx, () => {});
+          await player.play(new Response(wavBlob(pcm)));
+        }
       }
       if (pcm.length) {
         const blob = wavBlob(pcm);
@@ -222,18 +291,18 @@ export function App() {
             seconds: pcm!.length / 2 / 44100,
             took: (performance.now() - t0) / 1000,
             partial,
-            autoplay: !req.stream,
+            autoplay: !req.stream && !chat,
           },
           ...t,
         ]);
       }
     } catch (e: any) {
-      if (e.name !== "AbortError") setError(e.message);
+      player?.stop();
+      throw e;
     } finally {
       clearInterval(timer);
       setBusy("");
       abort = null;
-      player = null;
     }
   }
 
@@ -294,6 +363,7 @@ export function App() {
       case "streaming":
         return { cls: "bg-accent animate-pulse", label: "Streaming" };
       default:
+        if (chatBusy()) return { cls: "bg-warn animate-pulse", label: "Chat in progress…" };
         return { cls: "bg-ok shadow-[0_0_8px_var(--color-ok)]", label: "Engine ready" };
     }
   };
@@ -394,12 +464,19 @@ export function App() {
                 <p class="leading-snug">Clone a voice from a short clip. Drop an audio file here, or press <b class="text-ink-200">New</b>.</p>
               </div>
             </Show>
+            <SavedVoices voices={storedVoices()} registered={voices()} disabled={!!busy() || chatBusy()} onEdit={(v) => setDialog({ file: null, saved: v })} onChanged={refreshSaved} onRestored={refresh} />
+            <Show when={libraryError()}><div class={`${errorBox} mt-2 text-xs`} role="alert">{libraryError()}</div></Show>
           </div>
         </section>
 
         {/* script + takes */}
         <div class="order-1 flex min-h-0 flex-col gap-3 lg:order-2">
-          <section class={`${panel} min-h-[320px] flex-[1.15]`}>
+          <nav class="flex flex-none items-center gap-1 rounded-xl border border-ink-700 bg-ink-900 p-1" aria-label="Workspace">
+            <button class={`${view() === "script" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "script"} onClick={() => setView("script")}>Script</button>
+            <button class={`${view() === "chat" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "chat"} onClick={() => setView("chat")}>Chat</button>
+          </nav>
+          <ChatPanel active={view() === "chat"} speechBusy={!!busy()} online={online()} localChat={info()?.chat} voice={voice()} onBusyChange={setChatBusy} onStop={stopAll} onPrepareAudio={preparePlayback} onSpeak={(reply) => synthesize(request(reply, true), true)} />
+          <section class={`${panel} min-h-[320px] flex-[1.15]`} style={{ display: view() === "script" ? undefined : "none" }}>
             <div class={panelHead}>
               <span class={panelTitle}>Script</span>
               <div class="flex-1" />
@@ -476,7 +553,7 @@ export function App() {
               <Show
                 when={busy()}
                 fallback={
-                  <button class={`${btnPrimary} ${btnLg}`} onClick={generate} disabled={!text().trim() || !online()}>
+                  <button class={`${btnPrimary} ${btnLg}`} onClick={generate} disabled={chatBusy() || !text().trim() || !online()}>
                     <Icon name="bolt" size={15} /> Generate
                   </button>
                 }
@@ -570,13 +647,13 @@ export function App() {
           </div>
           <div class="flex flex-col gap-5 p-3.5">
             <div>
-              <div class={sectionLabel}>{speakers().length ? "Cast" : "Voice"}</div>
+              <div class={sectionLabel}>{view() === "script" && speakers().length ? "Cast" : "Voice"}</div>
               <Show
-                when={speakers().length}
+                when={view() === "script" && speakers().length}
                 fallback={
                   <>
                     {voiceSelect(voice, setVoice, "Default voice (no clone)")}
-                    <p class="mt-2 text-xs leading-snug text-ink-500">Add speaker lines (S0, S1…) to the script to cast several voices.</p>
+                    <p class="mt-2 text-xs leading-snug text-ink-500">{view() === "chat" ? "Assistant replies use this voice. Speech controls below also apply to chat." : "Add speaker lines (S0, S1…) to the script to cast several voices."}</p>
                   </>
                 }
               >
@@ -634,6 +711,7 @@ export function App() {
               <Toggle label="Play while generating" hint="Stream audio as soon as it is ready." checked={stream()} onChange={setStream} />
               <Toggle label="Sentence by sentence" hint="Steadier voice and no stalls on long text." checked={split()} onChange={setSplit} />
             </div>
+            <AdvancedSpeech value={advanced()} onChange={setAdvanced} />
           </div>
         </aside>
       </div>
@@ -643,6 +721,8 @@ export function App() {
           <VoiceDialog
             info={info()}
             file={d().file}
+            saved={d().saved}
+            onStored={() => { void refreshSaved(); }}
             onClose={() => setDialog(null)}
             onSaved={(name) => {
               setDialog(null);

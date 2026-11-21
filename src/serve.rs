@@ -12,6 +12,9 @@
 //! - `POST /v1/voices?name=NAME&text=TRANSCRIPT`: body is a WAV clip; registers a voice to clone. Without `text`
 //!   the clip is transcribed first when `fluid-speech` is installed.
 //! - `GET /v1/voices`: registered voice names. `GET /health`: `ok`.
+//! - `POST /v1/chat/completions`: text replies using the same CUDA backbone when loaded with a text head,
+//!   or an external OpenAI-compatible API when `endpoint` is supplied. Native replies include separate
+//!   reasoning and `speech_text`, which can be sent to `/v1/speak`.
 //! - `POST /v1/transcribe`: body is an audio clip; returns `{"text": ...}`. Runs the `fluid-speech` binary (found on
 //!   `PATH`, or named by `$FLUID_SPEECH`) on the CPU (`$DRAMA_TRANSCRIBE_DEVICE` to change), because the GPU is
 //!   taken by the TTS model. `501` when it is not installed. `GET /v1/info` says whether it is.
@@ -34,6 +37,9 @@ use crate::codec::SAMPLE_RATE;
 use crate::engine::SampleParams;
 use crate::prompt::Reference;
 use crate::tts::{SpeakOpts, Tts};
+
+#[path = "serve_chat.rs"]
+mod chat;
 
 /// Generation defaults for requests that leave a field out.
 #[derive(Clone, Copy)]
@@ -60,6 +66,8 @@ struct SpeakRequest {
     seed: Option<u64>,
     split: Option<bool>,
     max_new: Option<usize>,
+    first_chunk: Option<usize>,
+    stream_chunk: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +139,8 @@ fn transcription_disabled() -> HttpResponse {
 type Chunk = Result<Bytes, std::io::Error>;
 
 enum Job {
+    Chat { messages: Vec<crate::chat::Message>, options: crate::chat::Options,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, done: oneshot::Sender<Result<crate::chat::Reply>> },
     Speak { req: SpeakRequest, out: mpsc::UnboundedSender<Chunk>, started: oneshot::Sender<Result<()>> },
     AddVoice { name: String, text: String, wav: Bytes, done: oneshot::Sender<Result<()>> },
     Voices { done: oneshot::Sender<Vec<String>> },
@@ -212,6 +222,13 @@ fn resolve_voices(req: &SpeakRequest, voices: &HashMap<String, Reference>) -> Re
 fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaults, jobs: std_mpsc::Receiver<Job>) {
     for job in jobs {
         match job {
+            Job::Chat { messages, options, cancel, done } => {
+                #[cfg(not(feature = "mlx"))]
+                let result = tts.chat(&messages, &options, || done.is_closed() || cancel.load(std::sync::atomic::Ordering::Relaxed));
+                #[cfg(feature = "mlx")]
+                let result: Result<crate::chat::Reply> = { let _ = (messages, options, cancel); Err(anyhow!("local chat currently requires the CUDA backend")) };
+                let _ = done.send(result);
+            }
             Job::Voices { done } => {
                 let mut names: Vec<String> = voices.keys().cloned().collect();
                 names.sort();
@@ -244,8 +261,8 @@ fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaul
                         ..d.params
                     },
                     max_new: req.max_new.unwrap_or(d.max_new),
-                    first_chunk: d.first_chunk,
-                    chunk: d.chunk,
+                    first_chunk: req.first_chunk.unwrap_or(d.first_chunk),
+                    chunk: req.stream_chunk.unwrap_or(d.chunk),
                     split: req.split.unwrap_or(d.split),
                 };
                 let _ = started.send(Ok(()));
@@ -364,6 +381,9 @@ async fn speak(jobs: std_mpsc::Sender<Job>, req: HttpRequest, body: Bytes) -> Ht
     if sreq.text.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "no text");
     }
+    if [sreq.max_new, sreq.first_chunk, sreq.stream_chunk].contains(&Some(0)) {
+        return error(StatusCode::BAD_REQUEST, "max_new, first_chunk and stream_chunk must be positive");
+    }
     let stream = sreq.stream;
     let (out, mut rx) = mpsc::unbounded_channel();
     let (started, started_rx) = oneshot::channel();
@@ -428,11 +448,12 @@ async fn transcribe_route(body: Bytes) -> HttpResponse {
     }
 }
 
-async fn info() -> HttpResponse {
+async fn info(chat_enabled: bool, context_tokens: usize) -> HttpResponse {
     let bin = fluid_speech();
     HttpResponse::Ok().json(&serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "sample_rate": SAMPLE_RATE,
+        "chat": {"enabled": chat_enabled, "context_tokens": context_tokens},
         "transcription": {
             "enabled": bin.is_some(),
             "binary": bin.map(|p| p.display().to_string()),
@@ -459,26 +480,30 @@ where
     F: FnOnce() -> Result<(Tts, HashMap<String, Reference>)> + Send + 'static,
 {
     let (jobs, rx) = std_mpsc::channel::<Job>();
-    let (ready_tx, ready) = std_mpsc::channel::<Result<()>>();
+    let (ready_tx, ready) = std_mpsc::channel::<Result<(bool, usize)>>();
     std::thread::Builder::new().name("drama-engine".into()).spawn(move || match load() {
         Ok((tts, voices)) => {
-            let _ = ready_tx.send(Ok(()));
+            #[cfg(not(feature = "mlx"))]
+            let enabled = tts.engine.model.text_head.is_some();
+            #[cfg(feature = "mlx")]
+            let enabled = false;
+            let _ = ready_tx.send(Ok((enabled, tts.engine.max_len)));
             worker(tts, voices, defaults, rx)
         }
         Err(e) => {
             let _ = ready_tx.send(Err(e));
         }
     })?;
-    ready.recv().map_err(|_| anyhow!("engine thread died while loading"))??;
-    serve(jobs, addr.to_string())?;
+    let (enabled, capacity) = ready.recv().map_err(|_| anyhow!("engine thread died while loading"))??;
+    serve(jobs, addr.to_string(), enabled, capacity)?;
     Ok(())
 }
 
 #[ntex::main(name = "drama", signals = true)]
-async fn serve(jobs: std_mpsc::Sender<Job>, addr: String) -> std::io::Result<()> {
+async fn serve(jobs: std_mpsc::Sender<Job>, addr: String, chat_enabled: bool, context_tokens: usize) -> std::io::Result<()> {
     eprintln!("listening on http://{addr}  (web UI at /, API docs at /docs)");
     HttpServer::new(async move |_| {
-        let (j1, j2, j3) = (jobs.clone(), jobs.clone(), jobs.clone());
+        let (j1, j2, j3, j4) = (jobs.clone(), jobs.clone(), jobs.clone(), jobs.clone());
         // voice clips are uploaded whole: allow a few minutes of 48 kHz stereo 16-bit WAV
         let cfg = web::WebAppConfig::new().set_state(web::types::PayloadConfig::new(64 << 20));
         App::new()
@@ -493,7 +518,8 @@ async fn serve(jobs: std_mpsc::Sender<Job>, addr: String) -> std::io::Result<()>
                     .route(web::get().to(move || list_voices(j3.clone()))),
             )
             .service(web::resource("/v1/transcribe").route(web::post().to(transcribe_route)))
-            .service(web::resource("/v1/info").route(web::get().to(info)))
+            .service(web::resource("/v1/chat/completions").route(web::post().to(move |body: Bytes| chat::complete(j4.clone(), body))))
+            .service(web::resource("/v1/info").route(web::get().to(move || info(chat_enabled, context_tokens))))
             .default_service(web::get().to(ui))
     })
     .bind(addr.as_str(), ntex::SharedCfg::new("drama"))?

@@ -241,6 +241,8 @@ impl Hardware {
 pub struct Resolved {
     pub dir: PathBuf,
     pub experts: ExpertMode,
+    /// Source DRAMA checkpoint, including its full text head, even when running converted int4 experts.
+    pub original: Option<PathBuf>,
     /// One line for the user: what was chosen.
     pub summary: String,
 }
@@ -260,11 +262,16 @@ pub fn resolve(model: Option<&Path>, original: Option<&Path>, choice: Choice) ->
     let choice = if choice.want == Want::Auto { Choice { want: Want::Q4, ..choice } } else { choice };
     let model_is_original = model.is_some_and(is_original_dir);
     let explicit = model.filter(|_| !model_is_original).map(Path::to_path_buf);
-    let orig = original.map(Path::to_path_buf).or_else(|| model.filter(|_| model_is_original).map(Path::to_path_buf)).or_else(find_original);
+    let orig = original.map(Path::to_path_buf)
+        .or_else(|| model.filter(|_| model_is_original).map(Path::to_path_buf))
+        .or_else(|| model.and_then(Path::parent).map(|p| p.join(ORIGINAL_DIR)).filter(|p| is_original_dir(p)))
+        .or_else(find_original);
+    let adjacent_q4 = orig.as_deref().and_then(Path::parent).map(|p| p.join(Q4_DIR))
+        .filter(|p| complete(p) && p.join("tower.safetensors").is_file() && !is_dense_only(p));
     let q4 = if let Some(p) = explicit {
         p
     } else {
-        match (&orig, find_model()) {
+        match (&orig, adjacent_q4.or_else(find_model)) {
             (_, Some(d)) => d,
             (Some(o), None) if choice.want != Want::Q4 => generate_dense(o)?,
             _ => download()?,
@@ -281,12 +288,13 @@ fn gb(b: u64) -> f64 {
 /// [`resolve`] once the directories, model sizes and hardware are known.
 pub fn resolve_with(dir: PathBuf, original: Option<PathBuf>, choice: Choice, sizes: Sizes, hw: Hardware) -> Result<Resolved> {
     let Choice { want, vram_layers, reserve_bytes } = choice;
+    let source = original.clone();
     let q4 = |why: &str| {
         if is_dense_only(&dir) {
             bail!("{} has no int4 experts (generated from the original checkpoint): use FP8 experts", dir.display());
         }
         let summary = format!("int4 experts on the GPU{why}");
-        Ok(Resolved { dir: dir.clone(), experts: ExpertMode::Q4, summary })
+        Ok(Resolved { dir: dir.clone(), experts: ExpertMode::Q4, original: source.clone(), summary })
     };
     if want == Want::Q4 {
         if vram_layers.is_some() {
@@ -349,7 +357,7 @@ pub fn resolve_with(dir: PathBuf, original: Option<PathBuf>, choice: Choice, siz
         layers - n,
         gb(ram_needed)
     );
-    Ok(Resolved { dir, experts: ExpertMode::Fp8 { dir: orig, vram_layers: n }, summary })
+    Ok(Resolved { dir, experts: ExpertMode::Fp8 { dir: orig.clone(), vram_layers: n }, original: Some(orig), summary })
 }
 
 #[cfg(test)]

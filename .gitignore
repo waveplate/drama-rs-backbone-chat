@@ -1,4 +1,5 @@
 /target
+/outputs/
 /models
 /test
 /bench/*_bench

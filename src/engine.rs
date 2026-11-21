@@ -122,6 +122,8 @@ pub struct Engine {
     dec: DecodeBufs,
     pre: PrefillBufs,
     graph: Option<Graph>,
+    text_graph: Option<Graph>,
+    text_mode: bool,
     frame_host: Pinned<i32>,
     pub trace_logits: bool,
 }
@@ -234,7 +236,7 @@ impl Engine {
             sgate: DevBuf::alloc(F32)?,
             act: DevBuf::alloc((topk + 1) * mi.max(si) * F32)?,
             counter: DevBuf::zeros(16, &st)?,
-            main_logits: DevBuf::alloc(cfg.n_candidates() * F32)?,
+            main_logits: DevBuf::alloc(model.text_head.as_ref().map_or(cfg.n_candidates(), |h| h.shape[0].max(cfg.n_candidates())) * F32)?,
             tin: DevBuf::alloc(2 * d * F32)?,
             mixed: DevBuf::alloc(d * F32)?,
             r: DevBuf::alloc(d * F32)?,
@@ -325,6 +327,8 @@ impl Engine {
             dec,
             pre,
             graph: None,
+            text_graph: None,
+            text_mode: false,
             frame_host: Pinned::new(width)?,
             trace_logits: false,
             model,
@@ -333,6 +337,9 @@ impl Engine {
         // Everything a decode step touches lives at fixed addresses: capture it once.
         let graph = Graph::capture(&engine.st, || engine.record_step())?;
         engine.graph = Some(graph);
+        if engine.model.text_head.is_some() {
+            engine.text_graph = Some(Graph::capture(&engine.st, || engine.record_text_step())?);
+        }
         Ok(engine)
     }
 
@@ -340,6 +347,38 @@ impl Engine {
 
     fn s(&self) -> ffi::Stream {
         self.st.raw
+    }
+
+    pub fn prefill_text(&mut self, tokens: &[u32]) -> Result<()> {
+        if self.text_graph.is_none() { bail!("text chat was not enabled when loading the engine"); }
+        let width = self.model.cfg.frame_width();
+        let mut frames = vec![0i32; tokens.len() * width];
+        for (row, &token) in tokens.iter().enumerate() {
+            if token as usize >= self.model.embed_tokens.shape[0] { bail!("input token outside vocabulary"); }
+            frames[row * width] = token as i32;
+        }
+        self.text_mode = true;
+        self.prefill_rows(&frames, SampleParams::default())
+    }
+
+    pub fn text_logits(&self) -> Result<Vec<f32>> {
+        if !self.text_mode { bail!("text logits require text prefill"); }
+        let head = self.model.text_head.as_ref().expect("text enabled");
+        launched(unsafe { ffi::dr_gemv_bf16(head.bf16(), f(&self.dec.x), f(&self.dec.main_logits),
+            head.shape[0] as i32, self.model.cfg.text_config.hidden_size as i32,
+            self.model.final_norm.f32(), self.model.cfg.text_config.rms_norm_eps,
+            std::ptr::null(), 0, self.s()) }, "full text head")?;
+        self.dec.main_logits.download(head.shape[0], &self.st)
+    }
+
+    pub fn advance_text(&mut self, token: u32, position: usize) -> Result<()> {
+        if !self.text_mode || position >= self.max_len { bail!("invalid text decode state or position"); }
+        if token as usize >= self.model.embed_tokens.shape[0] { bail!("token outside vocabulary"); }
+        self.pre.emb.upload_at(0, self.model.embed_tokens.row_bf16(token as usize), &self.st)?;
+        self.d_in_frame.upload_at(0, &[token as i32], &self.st)?;
+        self.d_pos.upload_at(0, &[position as i32], &self.st)?;
+        self.text_graph.as_ref().expect("text enabled").launch(&self.st)?;
+        self.st.sync()
     }
 
     fn rmsnorm(&self, x: *const f32, w: &Dense, y: *mut f32, yb: *mut u16, rows: usize, eps: f32) -> Result<()> {
@@ -359,6 +398,11 @@ impl Engine {
 
     /// Run the prompt rows ([rows, width] row-major) and leave the engine ready to decode.
     pub fn prefill(&mut self, frames: &[i32], params: SampleParams) -> Result<()> {
+        self.text_mode = false;
+        self.prefill_rows(frames, params)
+    }
+
+    fn prefill_rows(&mut self, frames: &[i32], params: SampleParams) -> Result<()> {
         let cfg = self.model.cfg.clone();
         let width = cfg.frame_width();
         let rows = frames.len() / width;
@@ -432,8 +476,8 @@ impl Engine {
                     f(&p.x),
                     n as i32,
                     d as i32,
-                    cfg.semantic_start_token_id,
-                    cfg.semantic_end_token_id,
+                    if self.text_mode { 0 } else { cfg.semantic_start_token_id },
+                    if self.text_mode { -1 } else { cfg.semantic_end_token_id },
                     cfg.eos_token_id,
                     dc.vocab_size as i32,
                     dc.vq_backbone_codebooks as i32,
@@ -503,7 +547,7 @@ impl Engine {
 
         // Tower over this chunk's rows, except the prompt's last row (the first decode step's).
         let m = if start + n == rows { n - 1 } else { n };
-        if m > 0 {
+        if m > 0 && !self.text_mode {
             self.tower_prefill(d_frames, start, m)?;
         }
         Ok(())
@@ -697,7 +741,7 @@ impl Engine {
                 "frame_end",
             )
         }));
-        self.ops_backbone(&mut ops);
+        self.ops_backbone(&mut ops, false);
         let first = ops.iter().find_map(|o| o.weights);
         for k in 0..ops.len() {
             let next = ops[k + 1..].iter().find_map(|o| o.weights).or(first);
@@ -861,7 +905,14 @@ impl Engine {
         ops.push(self.op_gemv_q8(o_w, 0, o_w.n, f(&b.attn_o), None, res, y));
     }
 
-    fn ops_backbone<'a>(&'a self, ops: &mut Vec<Op<'a>>) {
+    fn record_text_step(&self) -> Result<()> {
+        let mut ops = Vec::new();
+        self.ops_backbone(&mut ops, true);
+        for op in ops { (op.run)(std::ptr::null(), 0)?; }
+        Ok(())
+    }
+
+    fn ops_backbone<'a>(&'a self, ops: &mut Vec<Op<'a>>, text: bool) {
         let cfg = &self.model.cfg;
         let tc = &cfg.text_config;
         let dc = &cfg.audio_decoder_config;
@@ -873,16 +924,16 @@ impl Engine {
             launched(
                 unsafe {
                     ffi::dr_embed(
-                        std::ptr::null(),
-                        self.model.cand_table.ptr::<u16>(),
+                        if text { self.pre.emb.ptr::<u16>() } else { std::ptr::null() },
+                        if text { std::ptr::null() } else { self.model.cand_table.ptr::<u16>() },
                         i(&self.d_in_frame),
                         0,
                         self.model.codebook_emb.bf16(),
                         f(&b.x),
                         1,
                         d as i32,
-                        cfg.semantic_start_token_id,
-                        cfg.semantic_end_token_id,
+                        if text { 0 } else { cfg.semantic_start_token_id },
+                        if text { -1 } else { cfg.semantic_end_token_id },
                         cfg.eos_token_id,
                         dc.vocab_size as i32,
                         dc.vq_backbone_codebooks as i32,
@@ -1045,6 +1096,7 @@ impl Engine {
 
     /// Replay one decode step and return the sampled frame.
     pub fn step(&mut self) -> Result<(Vec<i32>, Option<StepTrace>)> {
+        if self.text_mode { bail!("speech decoding requires a speech prefill"); }
         let width = self.model.cfg.frame_width();
         let g = self.graph.as_ref().expect("prefill first");
         g.launch(&self.st)?;

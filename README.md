@@ -219,6 +219,102 @@ Sampling defaults follow the reference server: `--temperature 1.0 --top-k 30 --t
 plus repetition-aware sampling over the last 16 frames. Multi-speaker text uses
 `<|speaker:N|>` tags (N in 0..15); inline tags like `[laughs]` are passed through.
 
+### Conversations and spoken replies (CUDA)
+
+`drama serve --chat` enables conversational replies in the existing web studio. Its Chat and Script tabs
+use the same loaded DRAMA model, TTS engine and voice controls. Text generation is part of drama-rs itself.
+For CLI conversations, `drama chat` generates a text reply with that same model. With `--speak` it then
+synthesizes the selected reply text; `--play` also plays it. These are two sequential passes through one
+loaded backbone. Conversation history contains text and optional reasoning; audio frames do not enter the
+text conversation. No separate Qwen model or weight modification is needed.
+
+The converted checkpoint contains the full input embedding but only the speech output head. Chat also uses
+the full-vocabulary `lm_head.weight` (BF16) from the **same original DRAMA checkpoint**. Normal model resolution
+finds it next to the converted directory, in `models/drama-3`, or in the drama-rs cache. You can point `--model`
+at the original directly, or use `--original PATH` when it is stored elsewhere. This adds about 0.96 GiB of GPU weights, plus a small logits buffer and
+a second CUDA graph. The backbone, experts, caches and scratch buffers are shared. Ordinary TTS without
+`--chat` does not load the extra head. Native chat currently requires CUDA; the existing MLX speech path is unchanged.
+
+```bash
+# Interactive text replies, optionally spoken using the same model
+drama chat --model models/drama-3-q4 --experts q4 \
+  --max-len 8192 --play \
+  --keep-last-messages 12 --session-out outputs/chat/session.json
+
+# A single question, with thinking enabled and reasoning printed separately
+drama chat --model models/drama-3-q4 --experts q4 \
+  --prompt "What is the capital of France?" \
+  --thinking --show-reasoning --max-tokens 1024 --speak
+
+# The web studio's Chat tab, using the same engine as /v1/speak
+drama serve --chat --model models/drama-3-q4 --experts q4 --max-len 8192
+```
+
+Build the UI before the binary to include the Chat tab: `(cd ui && pnpm install && pnpm build)`, then
+`cargo build --release`. Open `http://127.0.0.1:8080/`, select **Chat**, and choose **DRAMA (generate replies and speech)**.
+The optional external API mode can use another text model, including on MLX; it is independent of native chat.
+The studio also keeps voice clips and transcripts in browser storage so references can be restored after a
+server restart. Voice registration, reference editing and advanced speech settings work in both tabs.
+
+Text chat omits the system message by default. Some system prompts cause this speech-trained checkpoint to
+produce irrelevant refusals, even for ordinary factual questions. Start with an empty system field and put
+instructions in your user message. `--system` is available for experiments. The TTS pass still uses the original
+speech instructions in [`src/prompt.rs`](src/prompt.rs): `convert the provided text to speech`, or
+`convert the provided text to speech reference to the following:` when cloning a reference.
+
+The CLI and Chat settings expose these independent controls:
+
+| Control | CLI | Behavior |
+| --- | --- | --- |
+| Thinking | `--thinking` / `--thinking=false` | Opens the assistant's thinking block, or supplies an empty closed block. Defaults off. Reasoning counts toward the response limit. |
+| Show reasoning | `--show-reasoning` | Prints it separately in the CLI; the UI uses a collapsed disclosure. |
+| Keep reasoning in context | `--keep-reasoning` | Includes completed reasoning in future text prompts. Defaults off; unfinished thinking is excluded. |
+| Prior history | `--keep-last-messages N` | Keeps at most N prior non-system messages, excluding the current user message. Omitted keeps all that fit; 0 keeps just the current user and optional system. |
+| Token budget | `--context-tokens N` | Budget for prompt plus maximum response, at most `--max-len`. Defaults to the engine capacity. |
+| Context overflow | `--context-overflow trim\|error` | Removes oldest whole turns or returns an error. Never truncates the current question or system message. |
+| Response sampling | `--text-temperature`, `--text-top-k`, `--text-top-p`, `--seed` | Separate text sampling; existing `--temperature`, `--top-k`, `--top-p` control speech. |
+| Speech selection | `--speech-part MODE` | `final` (default), `quotes`, `tagged`, `reasoning`, `all`, or `none`. |
+| Speech tag | `--speech-tag say` | Tagged mode speaks only complete `<say>...</say>` spans. Ask the model to use that format in your user message. |
+
+History is trimmed in complete turns, so an odd message limit may keep fewer messages than requested.
+Trimming affects the next prompt, preserving the visible transcript. Each generation prefills fresh model
+state, which also lets speech safely reuse the caches between text turns. A question/system that cannot fit
+alongside the reserved response produces a clear error. Change `--max-len` at startup to allocate more capacity;
+changing the per-request context budget does not resize GPU buffers.
+
+Final-answer speech excludes reasoning, fenced code blocks and `<silent>...</silent>` blocks. Quotes mode
+speaks complete straight or curly double-quoted spans; tagged mode requires a closing tag and has no fallback.
+Reasoning is spoken only with the explicit `reasoning` or `all` selection. If generation runs out of tokens
+before closing its thinking block, the response marks reasoning as unfinished and the default selection has no
+final answer to speak. Increase the response limit to give it room to finish. The UI provides editable speech
+preview and **Speak selected text** for manual control without changing the conversation.
+
+In the CLI, `/thinking on|off`, `/reasoning-context on|off`, `/keep N|all`, and `/speech MODE` change the next
+turn's settings. `/reset` clears the conversation while retaining the optional system message; `/quit` exits.
+`--session-out` saves messages, separate reasoning, speech selections and usage after every reply, before
+speech synthesis. Voice cloning uses the existing `--ref-wav` / `--ref-text` pair.
+
+`POST /v1/chat/completions` accepts the conversation and native options; it returns complete JSON, including
+`choices[0].message.content`, `reasoning_content`, `reasoning_complete`, `speech_text`, `finish_reason`, and
+token usage with `dropped_messages`. The caller sends conversation history with each request; the server
+does not retain a shared conversation across clients. `/v1/info` reports `chat.enabled` and engine capacity.
+
+```bash
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "thinking": false,
+  "keep_reasoning": false,
+  "keep_last_messages": 12,
+  "max_tokens": 256,
+  "speech_part": "final"
+}'
+```
+
+This endpoint generates text only. Send its `speech_text` to `/v1/speak` to synthesize audio; the WebUI does
+this automatically with the selected voice. Local text and speech requests queue on the same GPU worker.
+Text completions return once finished; speech can stream through the existing WAV endpoint.
+See `/docs` for all request fields, including the optional external API proxy.
+
 ### HTTP server
 
 ```bash

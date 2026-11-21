@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
 use drama::engine::{Engine, SampleParams};
 use drama::{codec, gpu, model, tts};
 
+#[cfg(not(feature = "mlx"))]
+mod chat_cli;
+
 #[derive(Parser)]
 #[command(name = "drama", version, about = "Fish Audio Drama 3 text-to-speech")]
 struct Cli {
@@ -63,10 +66,10 @@ struct Common {
     #[cfg_attr(feature = "mlx", arg(hide = true))]
     #[arg(long, default_value_t = 3.0)]
     vram_reserve_gb: f64,
-    /// The original fishaudio/drama-3 checkpoint for fp8 experts. Default: `models/drama-3` (searched like the
-    /// model), then ~/.cache/drama-rs/drama-3
+    /// Original fishaudio/drama-3 weights for FP8 experts and text replies. Also found next to --model,
+    /// at models/drama-3, or in ~/.cache/drama-rs/drama-3. --model can name the original directly.
     #[cfg_attr(feature = "mlx", arg(hide = true))]
-    #[arg(long, env = "DRAMA_FP8_MODEL")]
+    #[arg(long, visible_alias = "original", env = "DRAMA_FP8_MODEL")]
     fp8_model: Option<PathBuf>,
     /// Context length (prompt rows + generated frames)
     #[arg(long, default_value_t = 4096)]
@@ -102,6 +105,14 @@ impl Common {
     fn params(&self) -> SampleParams {
         SampleParams { temperature: self.temperature, top_k: self.top_k, top_p: self.top_p, pad: 0, seed: self.seed }
     }
+    fn resolve_chat(&mut self) -> Result<drama::download::Resolved> {
+        // Account for the full text head before the normal FP8 expert placement.
+        self.vram_reserve_gb += 1.0;
+        let resolved = self.resolve()?;
+        anyhow::ensure!(resolved.original.is_some(),
+            "text replies need DRAMA's original text head; pass --model or --original pointing to the original DRAMA checkpoint");
+        Ok(resolved)
+    }
     fn engine(&self) -> Result<Engine> {
         let st = gpu::Stream::new()?;
         let r = self.resolve()?;
@@ -115,6 +126,9 @@ impl Common {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Generate conversational replies and speech using the loaded DRAMA model.
+    #[cfg(not(feature = "mlx"))]
+    Chat(chat_cli::Command),
     /// Synthesize speech (optionally cloning a reference voice) to a WAV file and/or speakers.
     Speak {
         #[command(flatten)]
@@ -193,6 +207,9 @@ enum Cmd {
     Serve {
         #[command(flatten)]
         common: Common,
+        /// Enable conversational replies in the web UI using the same loaded DRAMA model as speech.
+        #[arg(long)]
+        chat: bool,
         /// Address to listen on
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
@@ -250,7 +267,7 @@ fn main() -> Result<()> {
             }
             let t_load = Instant::now();
             let r = common.resolve()?;
-            let mut tts = tts::Tts::load_with(&r.dir, common.max_len, common.chunk, &r.experts)?;
+            let mut tts = tts::Tts::load_resolved(&r, common.max_len, common.chunk, false)?;
             let (free, total) = gpu::mem_info()?;
             eprintln!(
                 "ready in {:.1}s, GPU memory {:.2} / {:.2} GiB",
@@ -310,13 +327,17 @@ fn main() -> Result<()> {
                 p.finish()?;
             }
         }
-        Cmd::Serve { common, addr, voice, max_new, first_chunk, stream_chunk, no_split } => {
+        #[cfg(not(feature = "mlx"))]
+        Cmd::Chat(command) => command.run()?,
+        Cmd::Serve { mut common, chat, addr, voice, max_new, first_chunk, stream_chunk, no_split } => {
+            #[cfg(feature = "mlx")]
+            anyhow::ensure!(!chat, "local text chat currently requires the CUDA backend");
             let defaults = drama::serve::Defaults { params: common.params(), max_new, first_chunk, chunk: stream_chunk, split: !no_split };
-            let r = common.resolve()?;
-            let (dir, experts, max_len, chunk) = (r.dir, r.experts, common.max_len, common.chunk);
+            let r = if chat { common.resolve_chat()? } else { common.resolve()? };
+            let (max_len, chunk) = (common.max_len, common.chunk);
             let load = move || -> Result<_> {
                 let t = Instant::now();
-                let tts = tts::Tts::load_with(&dir, max_len, chunk, &experts)?;
+                let tts = tts::Tts::load_resolved(&r, max_len, chunk, chat)?;
                 let mut voices = std::collections::HashMap::new();
                 for v in &voice {
                     let mut it = v.splitn(3, '=');
