@@ -473,8 +473,8 @@ export function App() {
         {/* script + takes */}
         <div class="order-1 flex min-h-0 flex-col gap-3 lg:order-2">
           <nav class="flex flex-none items-center gap-1 rounded-xl border border-ink-700 bg-ink-900 p-1" aria-label="Workspace">
-            <button class={`${view() === "script" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "script"} onClick={() => setView("script")}>Script</button>
-            <button class={`${view() === "chat" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "chat"} onClick={() => setView("chat")}>Chat</button>
+            <button class={`${view() === "script" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "script" ? "true" : "false"} onClick={() => setView("script")}>Script</button>
+            <button class={`${view() === "chat" ? btnPrimary : btnGhost} flex-1`} aria-pressed={view() === "chat" ? "true" : "false"} onClick={() => setView("chat")}>Chat</button>
           </nav>
           <ChatPanel active={view() === "chat"} speechBusy={!!busy()} online={online()} localChat={info()?.chat} voice={voice()} onBusyChange={setChatBusy} onStop={stopAll} onPrepareAudio={preparePlayback} onSpeak={(reply) => synthesize(request(reply, true), true)} />
           <section class={`${panel} min-h-[320px] flex-[1.15]`} style={{ display: view() === "script" ? undefined : "none" }}>

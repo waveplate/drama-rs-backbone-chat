@@ -181,6 +181,10 @@ impl Layer {
     pub fn q4_in_ram(&self) -> (&Q4, &Q4) {
         self.q4().expect("experts in RAM are the int4 ones")
     }
+
+    pub fn q4_offloaded(&self) -> bool {
+        self.q4().is_some_and(|(gu, _)| gu.q.host().is_some())
+    }
 }
 
 pub struct TowerLayer {
@@ -396,7 +400,6 @@ impl Model {
     /// [`Model::load`] with the routed experts taken from `experts`.
     pub fn load_with(dir: &Path, stream: &Stream, experts: &ExpertMode) -> Result<Self> {
         let progress = std::io::IsTerminal::is_terminal(&std::io::stderr());
-        let placement = if matches!(experts, ExpertMode::Q4Ram { .. }) { Placement::Ram } else { Placement::Vram };
         let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join("drama.json")).context("read drama.json")?)?;
         if meta.format != "drama-rs-v1" || meta.q4_group != 64 || meta.q8_group != 128 {
             bail!("unsupported converted format in {}", dir.display());
@@ -404,6 +407,14 @@ impl Model {
         let cfg = meta.config;
         let tc = &cfg.text_config;
         let dc = &cfg.audio_decoder_config;
+        let vram_layers = match experts {
+            ExpertMode::Q4Ram { vram_layers, .. } => {
+                anyhow::ensure!(*vram_layers <= tc.num_hidden_layers, "--vram-layers exceeds the model's layer count");
+                *vram_layers
+            }
+            _ => tc.num_hidden_layers,
+        };
+        let placement = if vram_layers < tc.num_hidden_layers { Placement::Ram } else { Placement::Vram };
         let t0 = std::time::Instant::now();
         let mut uploaded = 0usize;
         let mut in_ram = 0usize;
@@ -422,7 +433,7 @@ impl Model {
                 stream,
                 prefix: format!("layer{i:02}."),
                 uploaded: &mut uploaded,
-                placement,
+                placement: if i < vram_layers { Placement::Vram } else { placement },
                 in_ram: &mut in_ram,
                 map: Some(file.map.clone()),
                 pin_left: &mut pin_left,

@@ -129,6 +129,8 @@ unsafe extern "C" fn cpu_wait(user: *mut c_void) {
 /// expert's four parts at the same offsets as an expert bank, so the decode kernels read slots like experts.
 struct ExpertCache {
     slots: usize,
+    /// Global layer indices whose experts are in RAM; resident layers bypass the cache.
+    ram_layers: Vec<usize>,
     /// gate_up q, gate_up sm, down q, down sm: [slots][bytes]
     banks: [DevBuf; 4],
     bytes: [usize; 4],
@@ -254,7 +256,8 @@ impl ExpertCache {
     /// Takes the VRAM free now less `keep_free`.
     fn new(model: &Model, keep_free: usize, st: &Stream) -> Result<Self> {
         let tc = &model.cfg.text_config;
-        let (gu0, dn0) = model.layers[0].q4_in_ram();
+        let ram_layers: Vec<usize> = model.layers.iter().enumerate().filter(|(_, l)| l.q4_offloaded()).map(|(li, _)| li).collect();
+        let (gu0, dn0) = model.layers[*ram_layers.first().expect("RAM placement has offloaded layers")].q4_in_ram();
         let (gq, gs) = gu0.expert_bytes();
         let (dq, ds) = dn0.expert_bytes();
         let bytes = [gq, gs, dq, ds];
@@ -268,7 +271,7 @@ impl ExpertCache {
         let total = tc.num_hidden_layers * tc.num_experts;
         let (free, _) = mem_info()?;
         // one more slot stays zeroed: the GPU pass points the experts the CPU computes at it
-        let slots = (free.saturating_sub(keep_free) / per).saturating_sub(1).min(total);
+        let slots = (free.saturating_sub(keep_free) / per).saturating_sub(1).min(ram_layers.len() * tc.num_experts);
         if slots < MIN_SLOTS {
             bail!(
                 "not enough VRAM for the expert cache: {:.2} GiB free, {:.2} GiB to keep free, at least {:.2} GiB needed",
@@ -289,6 +292,7 @@ impl ExpertCache {
         let topk = tc.num_experts_per_tok;
         let cache = Self {
             slots,
+            ram_layers,
             banks,
             bytes,
             map: DevBuf::alloc(total * I32)?,
@@ -494,16 +498,17 @@ impl Engine {
         if cpu_on {
             let mut layers = Vec::new();
             for l in &model.layers {
+                if !l.q4_offloaded() { layers.push(None); continue; }
                 norms.push(l.post_norm.buf.download::<f32>(d, &st)?);
                 let host = |b: &crate::model::Bank| b.host().expect("experts in RAM");
                 let (gu, dn) = l.q4_in_ram();
-                layers.push(LayerExperts {
+                layers.push(Some(LayerExperts {
                     gu_q: host(&gu.q),
                     gu_sm: host(&gu.sm) as *const u16,
                     d_q: host(&dn.q),
                     d_sm: host(&dn.sm) as *const u16,
                     norm: norms.last().unwrap().as_ptr(),
-                });
+                }));
             }
             cpu = Some(Box::new(CpuMoe::new(layers, tc.rms_norm_eps)));
             io = Some(Pinned::<Io>::new(1)?);
@@ -897,7 +902,7 @@ impl Engine {
             },
             "moe_permute",
         )?;
-        if let Some(c) = &self.cache {
+        if let Some(c) = self.cache.as_ref().filter(|_| layer.q4_offloaded()) {
             self.moe_prefill_ram(c, li, layer, &counts, first_chunk && !c.seeded)?;
         } else {
             launched(
@@ -971,12 +976,13 @@ impl Engine {
         }
 
         let missing: Vec<usize> = (0..e).filter(|&x| used(x) && map[x] < 0).collect();
-        let share = c.slots / tc.num_hidden_layers;
+        let share = c.slots / c.ram_layers.len();
+        let ram_index = c.ram_layers.binary_search(&li).expect("offloaded layer has a cache share");
         let mut seeds: Vec<(usize, usize)> = Vec::new();
         if seed {
             let mut by_use = missing.clone();
             by_use.sort_by_key(|&x| std::cmp::Reverse(counts[x]));
-            seeds = by_use.into_iter().take(share).enumerate().map(|(r, x)| (x, li * share + r)).collect();
+            seeds = by_use.into_iter().take(share).enumerate().map(|(r, x)| (x, ram_index * share + r)).collect();
         }
         for batch in missing.chunks(PF_EXPERTS) {
             let mut k = 0;
@@ -1379,7 +1385,7 @@ impl Engine {
             }
             let e = tc.num_experts;
             let topk = tc.num_experts_per_tok;
-            let cache = self.cache.as_ref();
+            let cache = self.cache.as_ref().filter(|_| layer.q4_offloaded());
             // Expert weights as raw (q, scale) pointers; the router warms L2 only for the int4 layout on the GPU. With the
             // int4 experts in RAM the kernels read the cache slots, addressed by slot ids.
             let (gq, gs, dq, ds, pf_sizes, fp8) = match (&layer.experts, cache) {

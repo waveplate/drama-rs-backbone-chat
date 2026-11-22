@@ -14,9 +14,12 @@ pub(crate) struct Command {
     prompt: Option<String>,
     #[arg(long)]
     interactive: bool,
-    /// Omitted by default; some system prompts disrupt this speech-trained checkpoint's text chat.
+    /// Pinned system-prompt text; sent as a user message unless --use-system-role is enabled.
+    #[arg(long = "system", visible_alias = "initial-message", default_value = "")]
+    initial_message: String,
+    /// Send the prompt with the real system role. Can cause unusual replies or refusals with DRAMA.
     #[arg(long)]
-    system: Option<String>,
+    use_system_role: bool,
     #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
     thinking: bool,
     #[arg(long)]
@@ -64,7 +67,8 @@ pub(crate) struct Command {
 
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
-        let mut options = Options { thinking: self.thinking, keep_reasoning: self.keep_reasoning,
+        let mut options = Options { initial_message: self.initial_message, use_system_role: self.use_system_role,
+            thinking: self.thinking, keep_reasoning: self.keep_reasoning,
             keep_last_messages: self.keep_last_messages, context_tokens: self.context_tokens,
             overflow: self.context_overflow, max_tokens: self.max_tokens, temperature: self.text_temperature,
             top_k: self.text_top_k, top_p: self.text_top_p, seed: self.common.seed,
@@ -78,13 +82,12 @@ impl Command {
             vec![tts.reference(path, self.ref_text.as_deref().unwrap())?]
         } else { Vec::new() };
         let mut history = Vec::new();
-        if let Some(system) = self.system.filter(|s| !s.trim().is_empty()) { history.push(Message::new("system", system)); }
         let pinned = history.clone();
         let interactive = self.interactive || self.prompt.is_none();
         let mut pending = self.prompt;
         let mut replies = Vec::new();
         let mut audio_index = 1;
-        if interactive { eprintln!("/quit, /reset, /thinking on|off, /reasoning-context on|off, /keep N|all, /speech final|quotes|tagged|reasoning|all|none"); }
+        if interactive { eprintln!("/quit, /reset, /system-role on|off, /thinking on|off, /reasoning-context on|off, /keep N|all, /speech final|quotes|tagged|reasoning|all|none"); }
         loop {
             let input = if let Some(prompt) = pending.take() { prompt } else {
                 eprint!("you> "); io::stderr().flush()?;
@@ -99,6 +102,8 @@ impl Command {
             if input.starts_with('/') {
                 let fields: Vec<&str> = input.split_whitespace().collect();
                 match fields.as_slice() {
+                    ["/system-role", "on"] => options.use_system_role = true,
+                    ["/system-role", "off"] => options.use_system_role = false,
                     ["/thinking", "on"] => options.thinking = true,
                     ["/thinking", "off"] => options.thinking = false,
                     ["/reasoning-context", "on"] => options.keep_reasoning = true,
@@ -120,7 +125,8 @@ impl Command {
             println!("{}", reply.content);
             eprintln!("{} prompt + {} completion tokens; {} messages omitted from context; finish={}",
                 reply.usage.prompt_tokens, reply.usage.completion_tokens, reply.usage.dropped_messages, reply.finish_reason);
-            if !reply.reasoning_complete { eprintln!("response ended during thinking; increase --max-tokens for a final answer"); }
+            if reply.finish_reason == "length" { eprintln!("maximum response tokens reached (reasoning and answer share this budget)"); }
+            if reply.reasoning_unseparated { eprintln!("no </think> marker generated; reasoning and final answer could not be separated; inspect --session-out for the raw response"); }
             history.push(reply.message());
             replies.push(reply);
             if let Some(path) = &self.session_out {

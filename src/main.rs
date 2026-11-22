@@ -63,10 +63,11 @@ struct Common {
     #[cfg_attr(feature = "mlx", arg(help = "Routed experts: auto and q4 use converted int4 weights on Apple Silicon"))]
     #[arg(long, value_enum, default_value_t = Experts::Auto)]
     experts: Experts,
-    /// Advanced: how many layers' FP8 experts to put in VRAM (default: as many as fit), the rest in host RAM
+    /// Layers whose routed experts stay in VRAM (Q4 or FP8); the remaining experts stay in RAM.
+    /// With Q4, offloaded layers share a cache sized by --vram-gb. Omitted: the selected mode's default.
     #[cfg_attr(feature = "mlx", arg(hide = true))]
-    #[arg(long)]
-    fp8_vram_layers: Option<usize>,
+    #[arg(long, visible_aliases = ["fp8-vram-layers", "q4-vram-layers"])]
+    vram_layers: Option<usize>,
     /// Advanced: VRAM (GB) kept free for the KV caches, scratch, codec and CUDA context when placing FP8 experts
     #[cfg_attr(feature = "mlx", arg(hide = true))]
     #[arg(long, default_value_t = 3.0)]
@@ -90,7 +91,7 @@ struct Common {
     top_p: f32,
     #[arg(long, default_value_t = 0)]
     seed: u64,
-    /// Most VRAM to take, in GiB (0 = what is free less an automatic margin). When the whole model does not fit, the routed experts
+    /// Q4 VRAM budget, in GiB (0 = what is free less an automatic margin). When the whole model does not fit, the routed experts
     /// stay in RAM and a VRAM cache of the ones in use takes the rest of the limit: less VRAM, slower decoding.
     #[arg(long, default_value_t = 0.0)]
     vram_gb: f64,
@@ -112,11 +113,12 @@ impl Common {
     fn resolve_with_chat(&self, chat: bool) -> Result<drama::download::Resolved> {
         anyhow::ensure!(self.vram_gb.is_finite() && self.vram_gb >= 0.0, "--vram-gb must be finite and nonnegative");
         #[cfg(feature = "mlx")]
-        anyhow::ensure!(matches!(self.experts, Experts::Auto | Experts::Q4) && self.fp8_vram_layers.is_none() && self.fp8_model.is_none(),
+        anyhow::ensure!(matches!(self.experts, Experts::Auto | Experts::Q4) && self.vram_layers.is_none() && self.fp8_model.is_none(),
             "Apple Silicon uses converted int4 experts: select --experts q4; FP8 placement is available with the CUDA build");
         let choice = drama::download::Choice {
             want: self.experts.into(),
-            vram_layers: self.fp8_vram_layers,
+            // The download resolver places FP8 experts; Q4 placement happens below.
+            vram_layers: if matches!(self.experts, Experts::Q4 | Experts::Q4Ram) { None } else { self.vram_layers },
             reserve_bytes: ((self.vram_reserve_gb + if chat { 1.0 } else { 0.0 }) * (1u64 << 30) as f64) as u64,
         };
         let mut r = drama::download::resolve(self.model.as_deref(), self.fp8_model.as_deref(), choice)?;
@@ -125,8 +127,8 @@ impl Common {
                 "text replies need DRAMA's original text head; pass --model or --original pointing to the original DRAMA checkpoint");
         }
         r.experts = self.placed(&r, chat)?;
-        if matches!(r.experts, drama::model::ExpertMode::Q4Ram { .. }) {
-            r.summary = "int4 experts in RAM with a shared VRAM cache".into();
+        if let drama::model::ExpertMode::Q4Ram { vram_layers, .. } = &r.experts {
+            r.summary = format!("int4 experts: {vram_layers} layers resident in VRAM; remaining layers in RAM with a shared VRAM cache");
         }
         eprintln!("experts: {} (dense weights from {})", r.summary, r.dir.display());
         Ok(r)
@@ -142,9 +144,24 @@ impl Common {
         #[cfg(feature = "mlx")]
         let _ = chat;
         use drama::model::ExpertMode;
+        let layers = drama::model::sizes(&r.dir)?.layers;
+        if let Some(n) = self.vram_layers {
+            anyhow::ensure!(n <= layers, "--vram-layers must be between 0 and {layers}");
+        }
         match (&r.experts, self.experts) {
             #[cfg(not(feature = "mlx"))]
-            (ExpertMode::Q4, Experts::Q4Ram) => Ok(ExpertMode::Q4Ram { vram_limit: self.vram_limit() }),
+            (ExpertMode::Q4, _) if self.vram_layers.is_some() => {
+                let n = self.vram_layers.unwrap();
+                if n == layers {
+                    let fit = tts::Tts::fitting_with_extra(&r.dir, self.vram_limit(), if chat { 1 << 30 } else { 0 })?;
+                    anyhow::ensure!(matches!(fit, ExpertMode::Q4), "all {layers} layers do not fit the available VRAM budget; lower --vram-layers or increase --vram-gb");
+                    Ok(ExpertMode::Q4)
+                } else {
+                    Ok(ExpertMode::Q4Ram { vram_limit: self.vram_limit(), vram_layers: n })
+                }
+            }
+            #[cfg(not(feature = "mlx"))]
+            (ExpertMode::Q4, Experts::Q4Ram) => Ok(ExpertMode::Q4Ram { vram_limit: self.vram_limit(), vram_layers: 0 }),
             #[cfg(not(feature = "mlx"))]
             (ExpertMode::Q4, Experts::Auto) => tts::Tts::fitting_with_extra(&r.dir, self.vram_limit(), if chat { 1 << 30 } else { 0 }),
             (e, _) => Ok(e.clone()),

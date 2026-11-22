@@ -298,12 +298,12 @@ pub fn resolve_with(dir: PathBuf, original: Option<PathBuf>, choice: Choice, siz
     };
     if want == Want::Q4 {
         if vram_layers.is_some() {
-            bail!("--fp8-vram-layers only applies to FP8 experts");
+            bail!("Q4 layer placement is configured after resolving the model; pass --vram-layers through the CLI");
         }
         return q4("");
     }
     if matches!(want, Want::Fp8Vram | Want::Fp8Ram) && vram_layers.is_some() {
-        bail!("--fp8-vram-layers can't be combined with --experts fp8-vram or fp8-ram; use --experts fp8");
+        bail!("--vram-layers can't be combined with --experts fp8-vram or fp8-ram; use --experts fp8");
     }
     let Some(orig) = original else {
         if want == Want::Auto {
@@ -336,7 +336,7 @@ pub fn resolve_with(dir: PathBuf, original: Option<PathBuf>, choice: Choice, siz
         (_, Some(v)) => {
             let v = v.min(layers);
             if v > fit {
-                bail!("--fp8-vram-layers {v} needs more VRAM than is free: {fit} layers fit (free {:.1} GB, reserve {:.1} GB)", gb(hw.vram.unwrap_or(0)), gb(reserve_bytes));
+                bail!("--vram-layers {v} needs more VRAM than is free: {fit} layers fit (free {:.1} GB, reserve {:.1} GB)", gb(hw.vram.unwrap_or(0)), gb(reserve_bytes));
             }
             v
         }

@@ -96,21 +96,21 @@ unsafe impl Send for Shared {}
 pub struct CpuMoe {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    pub layers: Vec<LayerExperts>,
+    pub layers: Vec<Option<LayerExperts>>,
 }
 
 /// Spinning for a new job this long keeps the next layer's hand-over fast; after it a worker sleeps.
 const SPIN: Duration = Duration::from_micros(200);
 
 impl CpuMoe {
-    pub fn new(layers: Vec<LayerExperts>, eps: f32) -> Self {
+    pub fn new(layers: Vec<Option<LayerExperts>>, eps: f32) -> Self {
         let threads = std::env::var("DRAMA_CPU_THREADS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 2).max(1));
         let shared = Arc::new(Shared {
             job: UnsafeCell::new(Job {
-                layer: layers[0],
+                layer: layers.iter().flatten().copied().next().expect("CPU workers require offloaded experts"),
                 io: std::ptr::null_mut(),
                 eps,
                 experts: [(0, 0.0); TOPK],
@@ -143,7 +143,7 @@ impl CpuMoe {
         let s = &*self.shared;
         let job = &mut *s.job.get();
         let io_ref = &*io;
-        job.layer = self.layers[layer];
+        job.layer = self.layers[layer].expect("CPU jobs only address offloaded layers");
         job.io = io;
         job.n = 0;
         for k in 0..TOPK {

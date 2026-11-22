@@ -283,22 +283,15 @@
     },
     "/v1/chat/completions": {
       "post": {
-        "summary": "Generate a reply with the shared backbone or an external API",
+        "summary": "Generate a reply using the shared DRAMA model",
         "operationId": "chatCompletion",
-        "description": "Start drama serve --chat (CUDA) to enable replies using the same DRAMA model and worker as speech. Uses normal model resolution, including the original DRAMA text head. Returns complete JSON (no SSE); POST speech_text to /v1/speak. A nonempty endpoint selects the external proxy instead.",
+        "description": "Start drama serve --chat (CUDA) to enable replies using the same DRAMA model and worker as speech. Uses normal model resolution, including the original DRAMA text head. Returns complete JSON (no SSE); POST speech_text to /v1/speak for audio.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ChatRequest"
-                  },
-                  {
-                    "$ref": "#/components/schemas/ExternalChatRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/ChatRequest"
               },
               "example": {
                 "messages": [
@@ -316,7 +309,7 @@
         },
         "responses": {
           "200": {
-            "description": "Native reply with separate reasoning, speech_text and usage; or external API JSON.",
+            "description": "DRAMA reply with separate reasoning, speech_text, raw response and token usage.",
             "content": {
               "application/json": {
                 "schema": {
@@ -327,9 +320,6 @@
           },
           "400": {
             "description": "Invalid conversation/options, context overflow or native chat disabled."
-          },
-          "502": {
-            "description": "External chat API failed."
           },
           "503": {
             "description": "Engine unavailable."
@@ -461,8 +451,18 @@
         "required": [
           "messages"
         ],
-        "description": "Native CUDA chat. Omit system by default; an optional system may appear first. Conversation must end with user.",
+        "description": "Use initial_message for pinned prompt text before the conversation. Sent as a user message by default; use_system_role opts into a real system message, which can cause unusual DRAMA replies or refusals. A leading system entry in messages uses the same role setting. Conversation must end with user.",
         "properties": {
+          "initial_message": {
+            "type": "string",
+            "default": "",
+            "description": "Pinned system-prompt text before the conversation. Retained across history trimming; sent as user text unless use_system_role is true."
+          },
+          "use_system_role": {
+            "type": "boolean",
+            "default": false,
+            "description": "Send the pinned prompt as a real system message instead of user text. DRAMA may produce unusual replies or irrelevant refusals with this enabled."
+          },
           "messages": {
             "type": "array",
             "minItems": 1,
@@ -490,7 +490,7 @@
             ],
             "minimum": 0,
             "default": null,
-            "description": "Maximum prior non-system messages, excluding current user. Drop whole turns; 0 keeps only current user and optional system; null keeps all that fit."
+            "description": "Maximum prior conversation messages, excluding current user and the pinned initial message. Drop whole turns; 0 keeps only current user and initial message; null keeps all that fit."
           },
           "context_tokens": {
             "type": [
@@ -508,7 +508,7 @@
               "error"
             ],
             "default": "trim",
-            "description": "Drop oldest turns or fail if prompt plus max_tokens exceeds context. Never shorten current user or system."
+            "description": "Drop oldest turns or fail if prompt plus max_tokens exceeds context. Never shorten the current or initial user message."
           },
           "max_tokens": {
             "type": "integer",
@@ -560,60 +560,6 @@
           }
         }
       },
-      "ExternalChatRequest": {
-        "type": "object",
-        "required": [
-          "endpoint",
-          "messages",
-          "temperature"
-        ],
-        "properties": {
-          "endpoint": {
-            "type": "string",
-            "format": "uri",
-            "description": "Nonempty complete HTTP(S) chat-completions URL selects external proxy."
-          },
-          "api_key": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "writeOnly": true
-          },
-          "model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "messages": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "$ref": "#/components/schemas/ChatMessage"
-            }
-          },
-          "temperature": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 2
-          },
-          "max_tokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 1
-          },
-          "extra": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "Provider options; cannot override messages, model, stream, temperature or max_tokens."
-          }
-        }
-      },
       "ChatResponse": {
         "type": "object",
         "properties": {
@@ -648,6 +594,14 @@
                         "speech_text": {
                           "type": "string",
                           "description": "Selected speech text; empty if no final answer or matching span."
+                        },
+                        "raw_content": {
+                          "type": "string",
+                          "description": "Decoded generated text, preserving thinking markers. Excludes the assistant prefix already supplied by the prompt."
+                        },
+                        "reasoning_unseparated": {
+                          "type": "boolean",
+                          "description": "No closing thinking marker or separated final answer was generated. The text in reasoning_content cannot be reliably divided into reasoning and answer text."
                         }
                       }
                     }

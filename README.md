@@ -76,7 +76,10 @@ when the card is too small.
 
 Advanced controls:
 
-- `--fp8-vram-layers N`: put exactly N layers' experts in VRAM (with `--experts fp8` or `auto`), the rest in RAM.
+- `--vram-layers N`: keep the first N layers' routed experts resident in VRAM, for Q4 or FP8. The rest stay
+  in RAM. Q4 uses its shared expert cache for the offloaded layers; FP8 reads the RAM weights over PCIe.
+  Dense attention/shared-expert weights, the codec and the optional text head still use VRAM.
+  `--fp8-vram-layers` and `--q4-vram-layers` remain aliases of this generic option.
 - `--vram-reserve-gb G` (default 3): VRAM kept free for the CUDA context, KV caches, scratch buffers and codec when
   placing experts. Raise it for a larger `--max-len` or `--chunk`, or if another process uses the GPU.
 
@@ -119,6 +122,14 @@ voice part (the reference) is the same as the last one starts from the saved sta
 prefilled. The codec's encoder (it runs once per reference voice) reads its weights from page-locked RAM too, which
 leaves 0.4 GiB more to the cache. The output is bit-identical to the experts-in-VRAM run; a smaller cache only means
 more copies.
+
+Q4 supports fixed layer placement as well as its dynamic expert cache. For example, `--experts q4
+--vram-layers 10 --vram-gb 12` keeps the first ten layers' experts fully resident, places the remaining
+layers' experts in RAM, and uses the rest of the 12 GiB budget for their shared cache. The layer count
+does not replace the memory budget: cached experts can come from any offloaded layer. Zero resident layers
+selects the original Q4-RAM behavior; all layers selects full Q4 in VRAM, provided the budget fits.
+Omitting the layer count preserves the existing placement defaults. `--no-voice-reuse` controls the
+independent speech-prefix cache.
 
 Measured on an RTX 4090 (PCIe 4.0 x16) with a cloned voice, the second and third of three sentences (the cache is
 warm, the voice part is reused), `--vram-gb` limiting the engine as a smaller card would:
@@ -295,6 +306,10 @@ drama serve --chat --model models/drama-3-q4 --experts q4 --max-len 8192
 drama serve --chat --model models/drama-3-q4 --experts q4-ram \
   --vram-gb 12 --max-len 8192
 
+# Pin ten layers' Q4 experts in VRAM and cache experts from the remaining layers
+drama serve --chat --model models/drama-3-q4 --experts q4 \
+  --vram-layers 10 --vram-gb 12 --max-len 8192
+
 # CLI conversations use the same offload and context controls
 drama chat --model models/drama-3-q4 --experts q4-ram \
   --vram-gb 12 --max-len 8192 --play --keep-last-messages 12
@@ -312,14 +327,25 @@ Turning it off buffers each sentence until generation finishes. The API exposes 
 boolean, defaulting to true.
 
 Build the UI before the binary to include the Chat tab: `(cd ui && pnpm install && pnpm build)`, then
-`cargo build --release`. Open `http://127.0.0.1:8080/`, select **Chat**, and choose **DRAMA (generate replies and speech)**.
-The optional external API mode can use another text model, including on MLX; it is independent of native chat.
+`cargo build --release`. Open `http://127.0.0.1:8080/` and select **Chat**.
 The studio also keeps voice clips and transcripts in browser storage so references can be restored after a
 server restart. Voice registration, reference editing and advanced speech settings work in both tabs.
 
-Text chat omits the system message by default. Some system prompts cause this speech-trained checkpoint to
-produce irrelevant refusals, even for ordinary factual questions. Start with an empty system field and put
-instructions in your user message. `--system` is available for experiments. The TTS pass still uses the original
+Each message has a bottom-right action row: **Edit**, **Speak**, **Speak selected**, **Delete**. Editing saves the
+new text into future conversation context and resets any stale reasoning and speech preview for that message;
+later replies are kept. Delete removes the selected message and its reasoning from visible history and future
+context. **Undo delete** restores the most recent removal. Deleting an answer allows **Retry reply** to answer
+the remaining question again. History edits are available while generation is idle. The pinned prompt is
+managed in Chat settings.
+
+**System prompt** stays available in Chat settings. By default it is sent as a pinned ordinary user message
+before the conversation. **Use a real system message** opts into the actual system role; the accompanying
+info explains that DRAMA can produce unusual replies or irrelevant refusals in that mode. The prompt appears
+once at the start of every model context in either mode, including when older turns are trimmed or deleted.
+Existing saved prompt text is preserved. In the CLI use `--system "Reply in short sentences."`
+(`--initial-message` is an alias), and add `--use-system-role` to opt into the real role. The API uses
+`initial_message` and `use_system_role`; a leading system entry in `messages` follows the same role setting.
+The TTS pass still uses the original
 speech instructions in [`src/prompt.rs`](src/prompt.rs): `convert the provided text to speech`, or
 `convert the provided text to speech reference to the following:` when cloning a reference.
 
@@ -330,38 +356,49 @@ The CLI and Chat settings expose these independent controls:
 | Thinking | `--thinking` / `--thinking=false` | Opens the assistant's thinking block, or supplies an empty closed block. Defaults off. Reasoning counts toward the response limit. |
 | Show reasoning | `--show-reasoning` | Prints it separately in the CLI; the UI uses a collapsed disclosure. |
 | Keep reasoning in context | `--keep-reasoning` | Includes completed reasoning in future text prompts. Defaults off; unfinished thinking is excluded. |
-| Prior history | `--keep-last-messages N` | Keeps at most N prior non-system messages, excluding the current user message. Omitted keeps all that fit; 0 keeps just the current user and optional system. |
+| System prompt | `--system TEXT` | Pinned before the conversation, sent as a user message by default. |
+| Actual system role | `--use-system-role` | Opts into the real system role. DRAMA can behave unusually with it enabled. |
+| Prior history | `--keep-last-messages N` | Keeps at most N prior conversation messages, excluding the current user and pinned initial message. Omitted keeps all that fit; 0 keeps just the current and initial messages. |
 | Token budget | `--context-tokens N` | Budget for prompt plus maximum response, at most `--max-len`. Defaults to the engine capacity. |
-| Context overflow | `--context-overflow trim\|error` | Removes oldest whole turns or returns an error. Never truncates the current question or system message. |
+| Context overflow | `--context-overflow trim\|error` | Removes oldest whole turns or returns an error. Never truncates the current or initial message. |
 | Response sampling | `--text-temperature`, `--text-top-k`, `--text-top-p`, `--seed` | Separate text sampling; existing `--temperature`, `--top-k`, `--top-p` control speech. |
 | Speech selection | `--speech-part MODE` | `final` (default), `quotes`, `tagged`, `reasoning`, `all`, or `none`. |
 | Speech tag | `--speech-tag say` | Tagged mode speaks only complete `<say>...</say>` spans. Ask the model to use that format in your user message. |
 
 History is trimmed in complete turns, so an odd message limit may keep fewer messages than requested.
 Trimming affects the next prompt, preserving the visible transcript. Each generation prefills fresh model
-state, which also lets speech safely reuse the caches between text turns. A question/system that cannot fit
+state, which also lets speech safely reuse the caches between text turns. A question/initial message that cannot fit
 alongside the reserved response produces a clear error. Change `--max-len` at startup to allocate more capacity;
 changing the per-request context budget does not resize GPU buffers.
 
 Final-answer speech excludes reasoning, fenced code blocks and `<silent>...</silent>` blocks. Quotes mode
 speaks complete straight or curly double-quoted spans; tagged mode requires a closing tag and has no fallback.
-Reasoning is spoken only with the explicit `reasoning` or `all` selection. If generation runs out of tokens
-before closing its thinking block, the response marks reasoning as unfinished and the default selection has no
-final answer to speak. Increase the response limit to give it room to finish. The UI provides editable speech
-preview and **Speak selected text** for manual control without changing the conversation.
+Reasoning is spoken automatically only with the explicit `reasoning` or `all` selection. The thinking prompt
+matches the checkpoint's supplied template: it opens `<think>`, and generated `</think>` separates reasoning
+from the final answer. If no closing marker is generated, the UI shows the text as an unseparated response
+instead of claiming it is all reasoning. Automatic final-answer speech stays empty; manual **Speak** and
+**Speak selected** remain available. Editing and saving that text explicitly turns it into answer text.
 
-In the CLI, `/thinking on|off`, `/reasoning-context on|off`, `/keep N|all`, and `/speech MODE` change the next
-turn's settings. `/reset` clears the conversation while retaining the optional system message; `/quit` exits.
+`finish=length` means the maximum response-token limit was reached; that budget includes both reasoning and
+the answer. It does not by itself prove the prose is visibly cut off or that an answer was misclassified.
+Each assistant message's **Raw response** disclosure preserves generated markers and the stop reason for
+inspection. The UI trusts the server's separated content fields rather than parsing the final answer again.
+The speech preview remains editable independently of conversation history.
+
+In the CLI, `/system-role on|off`, `/thinking on|off`, `/reasoning-context on|off`, `/keep N|all`, and `/speech MODE` change the next
+turn's settings. `/reset` clears the conversation while retaining the initial message; `/quit` exits.
 `--session-out` saves messages, separate reasoning, speech selections and usage after every reply, before
 speech synthesis. Voice cloning uses the existing `--ref-wav` / `--ref-text` pair.
 
 `POST /v1/chat/completions` accepts the conversation and native options; it returns complete JSON, including
-`choices[0].message.content`, `reasoning_content`, `reasoning_complete`, `speech_text`, `finish_reason`, and
-token usage with `dropped_messages`. The caller sends conversation history with each request; the server
+`choices[0].message.content`, `reasoning_content`, `reasoning_complete`, `reasoning_unseparated`, `raw_content`
+and `speech_text`, along with `choices[0].finish_reason` and token usage with `dropped_messages`.
+The caller sends conversation history with each request; the server
 does not retain a shared conversation across clients. `/v1/info` reports `chat.enabled` and engine capacity.
 
 ```bash
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "initial_message": "Answer in short, complete sentences.",
   "messages": [{"role": "user", "content": "What is the capital of France?"}],
   "thinking": false,
   "keep_reasoning": false,
@@ -374,7 +411,7 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '
 This endpoint generates text only. Send its `speech_text` to `/v1/speak` to synthesize audio; the WebUI does
 this automatically with the selected voice. Local text and speech requests queue on the same GPU worker.
 Text completions return once finished; speech can stream through the existing WAV endpoint.
-See `/docs` for all request fields, including the optional external API proxy.
+See `/docs` for request and response fields.
 
 ### HTTP server
 

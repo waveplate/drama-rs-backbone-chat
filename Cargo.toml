@@ -27,7 +27,7 @@ download = ["dep:ureq"]
 # the `drama` command-line binary (clap). Disable default features to use drama as a library
 cli = ["download", "serve", "dep:clap"]
 # `drama::serve`: an HTTP server (ntex) that renders text to WAV, whole or streamed
-serve = ["dep:ntex", "dep:tokio", "dep:ureq"]
+serve = ["dep:ntex", "dep:tokio"]
 
 [[bin]]
 name = "drama"

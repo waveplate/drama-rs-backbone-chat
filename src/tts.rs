@@ -111,7 +111,7 @@ impl Tts {
         let fit_limit = if vram_limit == 0 { free.saturating_sub(auto_margin(free)) } else { vram_limit.min(free) };
         let (enc_bytes, dec_bytes) = Codec::sizes(&model_dir.join("codec.safetensors"))?;
         let whole = enc_bytes + dec_bytes + crate::model::full_vram(model_dir)? + extra_bytes as u64 <= fit_limit as u64;
-        Ok(if whole { ExpertMode::Q4 } else { ExpertMode::Q4Ram { vram_limit } })
+        Ok(if whole { ExpertMode::Q4 } else { ExpertMode::Q4Ram { vram_limit, vram_layers: 0 } })
     }
 
     /// [`Tts::load`] with the routed experts from `experts` (int4 on the GPU or in host RAM, or the original FP8 in host
@@ -140,7 +140,7 @@ impl Tts {
         anyhow::ensure!(text_checkpoint.is_none(), "native text chat currently requires the CUDA backend");
         let (engine, codec) = match experts {
             #[cfg(not(feature = "mlx"))]
-            ExpertMode::Q4Ram { vram_limit } => Self::load_offloaded(model_dir, max_len, chunk, *vram_limit, experts, text_checkpoint)?,
+            ExpertMode::Q4Ram { vram_limit, .. } => Self::load_offloaded(model_dir, max_len, chunk, *vram_limit, experts, text_checkpoint)?,
             _ => {
                 let codec = Codec::load(&model_dir.join("codec.safetensors"))?;
                 let st = crate::gpu::Stream::new()?;

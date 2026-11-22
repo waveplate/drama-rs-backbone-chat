@@ -4,16 +4,17 @@ export interface ChatMessage {
   content: string;
   reasoning_content?: string;
   reasoning_complete?: boolean;
+  reasoning_unseparated?: boolean;
+  raw_content?: string;
+  finish_reason?: string;
+  thinking_requested?: boolean;
 }
 export interface ChatSettings {
-  provider: "local" | "external";
-  endpoint: string;
-  model: string;
-  system: string;
+  initialMessage: string;
+  useSystemRole: boolean;
   temperature: number;
   maxTokens: string;
   autoSpeak: boolean;
-  extra: string;
   thinking: boolean;
   keepReasoning: boolean;
   keepLastMessages: string;
@@ -33,15 +34,27 @@ export interface ChatResult {
 }
 const STORE = "drama.chat.v2";
 export function loadChatSettings(): ChatSettings {
-  let saved: Partial<ChatSettings> = {};
+  let saved: Partial<ChatSettings> & { system?: string } = {};
   try {
-    const value = localStorage.getItem(STORE);
-    saved = value ? JSON.parse(value) : { ...JSON.parse(localStorage.getItem("drama.chat.v1") ?? "{}"), provider: localStorage.getItem("drama.chat.v1") ? "external" : "local" };
+    saved = JSON.parse(localStorage.getItem(STORE) ?? localStorage.getItem("drama.chat.v1") ?? "{}") ?? {};
   } catch {}
-  return { provider: "local", endpoint: "http://127.0.0.1:8081/v1", model: "", system: "",
-    temperature: 0.7, maxTokens: "512", autoSpeak: true, extra: "{}", thinking: false,
-    keepReasoning: false, keepLastMessages: "", contextTokens: "", overflow: "trim", topK: 40,
-    topP: 0.9, seed: "0", speechPart: "final", speechTag: "say", ...saved };
+  return {
+    initialMessage: typeof saved.initialMessage === "string" ? saved.initialMessage : typeof saved.system === "string" ? saved.system : "",
+    useSystemRole: saved.useSystemRole === true,
+    temperature: saved.temperature ?? 0.7,
+    maxTokens: saved.maxTokens ?? "512",
+    autoSpeak: saved.autoSpeak !== false,
+    thinking: saved.thinking === true,
+    keepReasoning: saved.keepReasoning === true,
+    keepLastMessages: saved.keepLastMessages ?? "",
+    contextTokens: saved.contextTokens ?? "",
+    overflow: saved.overflow ?? "trim",
+    topK: saved.topK ?? 40,
+    topP: saved.topP ?? 0.9,
+    seed: saved.seed ?? "0",
+    speechPart: saved.speechPart ?? "final",
+    speechTag: saved.speechTag ?? "say",
+  };
 }
 export function saveChatSettings(settings: ChatSettings) {
   try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch {}
@@ -51,27 +64,6 @@ function integer(value: string, label: string, minimum: number): number | undefi
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < minimum) throw new Error(`${label} must be a whole number of at least ${minimum}, or blank.`);
   return n;
-}
-function endpointOf(value: string): string {
-  let url: URL;
-  try { url = new URL(value.trim()); } catch { throw new Error("Enter a complete chat API URL."); }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Use an HTTP or HTTPS URL. Enter credentials in the API key field.");
-  const path = url.pathname.replace(/\/+$/, "");
-  url.pathname = path.endsWith("/chat/completions") ? path : `${path || "/v1"}/chat/completions`;
-  url.hash = "";
-  return url.toString();
-}
-function splitThinking(raw: string) {
-  let thinking = !raw.includes("<think>") && raw.includes("</think>");
-  let content = "", reasoning = "", offset = 0;
-  for (const match of raw.matchAll(/<think>|<\/think>/g)) {
-    const piece = raw.slice(offset, match.index);
-    if (thinking) reasoning += piece; else content += piece;
-    thinking = match[0] === "<think>";
-    offset = match.index! + match[0].length;
-  }
-  if (thinking) reasoning += raw.slice(offset); else content += raw.slice(offset);
-  return { content: content.trim(), reasoning: reasoning.trim(), complete: !thinking };
 }
 function stripBlocks(text: string, open: string, close: string): string {
   let result = "", rest = text;
@@ -86,11 +78,10 @@ function stripBlocks(text: string, open: string, close: string): string {
 }
 /** Speech is selected independently from what remains visible or in context. */
 export function speechText(message: ChatMessage, settings: ChatSettings): string {
-  const parts = splitThinking(message.content);
-  const reasoning = message.reasoning_content ?? parts.reasoning;
+  const reasoning = message.reasoning_content ?? "";
   if (settings.speechPart === "none") return "";
   let text = settings.speechPart === "reasoning" ? reasoning : settings.speechPart === "all"
-    ? [reasoning, parts.content].filter(Boolean).join("\n\n") : parts.content;
+    ? [reasoning, message.content].filter(Boolean).join("\n\n") : message.content;
   text = stripBlocks(stripBlocks(stripBlocks(text, "```", "```"), "~~~", "~~~"), "<silent>", "</silent>");
   if (settings.speechPart === "tagged") {
     const chunks: string[] = [], open = `<${settings.speechTag}>`, close = `</${settings.speechTag}>`;
@@ -115,49 +106,43 @@ export function speechText(message: ChatMessage, settings: ChatSettings): string
   }
   return text.trim();
 }
-export async function completeChat(settings: ChatSettings, apiKey: string, history: ChatMessage[], signal: AbortSignal): Promise<ChatResult> {
+export async function completeChat(settings: ChatSettings, history: ChatMessage[], signal: AbortSignal): Promise<ChatResult> {
   const maxTokens = integer(settings.maxTokens, "Max response tokens", 1);
   const keep = integer(settings.keepLastMessages, "Prior messages", 0);
   const context = integer(settings.contextTokens, "Context budget", 3);
   const seed = integer(settings.seed, "Seed", 0);
   if (!/^[a-zA-Z0-9_-]{1,32}$/.test(settings.speechTag)) throw new Error("Speech tag must be 1–32 letters, digits, underscores or hyphens.");
-  let kept = [...history];
-  if (settings.provider === "external" && keep !== undefined) {
-    while (kept.length - 1 > keep) {
-      let end = 1;
-      while (end < kept.length - 1 && kept[end].role !== "user") end++;
-      kept = kept.slice(end);
+  const messages: Record<string, unknown>[] = history.map((m) => {
+    const message: Record<string, unknown> = { role: m.role, content: m.content };
+    if (m.role === "assistant" && m.reasoning_content !== undefined) {
+      const keep = settings.keepReasoning && m.reasoning_complete !== false;
+      message.reasoning_content = keep ? m.reasoning_content : "";
+      message.reasoning_complete = m.reasoning_complete !== false;
     }
-  }
-  const messages: Record<string, unknown>[] = kept.map((m) => ({ role: m.role, content: m.content,
-    ...(settings.keepReasoning && m.reasoning_complete !== false && m.reasoning_content
-      ? { reasoning_content: m.reasoning_content, reasoning_complete: true } : {}) }));
-  if (settings.system.trim()) messages.unshift({ role: "system", content: settings.system.trim() });
-  let body: Record<string, unknown> = { messages, temperature: settings.temperature, max_tokens: maxTokens };
-  if (settings.provider === "local") {
-    body = { ...body, thinking: settings.thinking, keep_reasoning: settings.keepReasoning,
+    return message;
+  });
+  const body = { messages, temperature: settings.temperature, max_tokens: maxTokens,
+      initial_message: settings.initialMessage.trim(), use_system_role: settings.useSystemRole,
+      thinking: settings.thinking, keep_reasoning: settings.keepReasoning,
       keep_last_messages: keep, context_tokens: context, overflow: settings.overflow,
       top_k: settings.topK, top_p: settings.topP, seed, speech_part: settings.speechPart, speech_tag: settings.speechTag };
-  } else {
-    let extra: Record<string, unknown>;
-    try { extra = JSON.parse(settings.extra.trim() || "{}"); } catch { throw new Error("Additional API options must be valid JSON."); }
-    if (!extra || typeof extra !== "object" || Array.isArray(extra)) throw new Error("Additional API options must be a JSON object.");
-    const reserved = Object.keys(extra).filter((key) => ["messages", "model", "stream", "temperature", "max_tokens"].includes(key));
-    if (reserved.length) throw new Error(`Use the main chat controls for: ${reserved.join(", ")}.`);
-    body = { ...body, endpoint: endpointOf(settings.endpoint), api_key: apiKey.trim() || undefined, model: settings.model.trim() || undefined, extra };
-  }
   const response = await fetch("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
   if (!response.ok) throw new Error((await response.text()).trim() || `Chat returned HTTP ${response.status}.`);
   const data = await response.json();
   const result = data?.choices?.[0];
   const raw = result?.message;
-  const text = typeof raw?.content === "string" ? raw.content : Array.isArray(raw?.content)
-    ? raw.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text).join("\n") : "";
-  const parsed = splitThinking(text);
-  const message: ChatMessage = { role: "assistant", content: parsed.content,
-    reasoning_content: typeof raw?.reasoning_content === "string" ? raw.reasoning_content : parsed.reasoning,
-    reasoning_complete: raw?.reasoning_complete ?? parsed.complete };
+  const text = typeof raw?.content === "string" ? raw.content : "";
+  // Explicit response channels are authoritative; do not parse already-separated
+  // final text again (it may itself mention thinking markers).
+  const message: ChatMessage = { role: "assistant", content: text,
+    reasoning_content: typeof raw?.reasoning_content === "string" ? raw.reasoning_content : "",
+    reasoning_complete: raw?.reasoning_complete ?? true,
+    raw_content: typeof raw?.raw_content === "string" ? raw.raw_content : undefined,
+    finish_reason: typeof result?.finish_reason === "string" ? result.finish_reason : undefined,
+    thinking_requested: settings.thinking };
+  message.reasoning_unseparated = typeof raw?.reasoning_unseparated === "boolean" ? raw.reasoning_unseparated
+    : message.reasoning_complete === false && !message.content.trim() && !!message.reasoning_content?.trim();
   if (!message.content && !message.reasoning_content) throw new Error(data?.error?.message || "The model returned no assistant text. Check the token limit.");
-  return { message, speechText: settings.provider === "local" && typeof raw?.speech_text === "string" ? raw.speech_text : speechText(message, settings),
+  return { message, speechText: typeof raw?.speech_text === "string" ? raw.speech_text : speechText(message, settings),
     finishReason: result?.finish_reason ?? "", usage: data?.usage };
 }

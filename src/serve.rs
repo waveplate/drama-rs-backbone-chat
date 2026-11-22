@@ -12,9 +12,8 @@
 //! - `POST /v1/voices?name=NAME&text=TRANSCRIPT`: body is a WAV clip; registers a voice to clone. Without `text`
 //!   the clip is transcribed first when `fluid-speech` is installed.
 //! - `GET /v1/voices`: registered voice names. `GET /health`: `ok`.
-//! - `POST /v1/chat/completions`: text replies using the same CUDA backbone when loaded with a text head,
-//!   or an external OpenAI-compatible API when `endpoint` is supplied. Native replies include separate
-//!   reasoning and `speech_text`, which can be sent to `/v1/speak`.
+//! - `POST /v1/chat/completions`: text replies using the same CUDA backbone when loaded with a text head.
+//!   Replies include separate reasoning and `speech_text`, which can be sent to `/v1/speak`.
 //! - `POST /v1/transcribe`: body is an audio clip; returns `{"text": ...}`. Runs the `fluid-speech` binary (found on
 //!   `PATH`, or named by `$FLUID_SPEECH`) on the CPU (`$DRAMA_TRANSCRIBE_DEVICE` to change), because the GPU is
 //!   taken by the TTS model. `501` when it is not installed. `GET /v1/info` says whether it is.

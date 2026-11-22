@@ -36,9 +36,12 @@ pub enum Overflow { #[default] Trim, Error }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Options {
+    /// Pinned prompt before the conversation, sent as user text unless use_system_role is enabled.
+    pub initial_message: String,
+    pub use_system_role: bool,
     pub thinking: bool,
     pub keep_reasoning: bool,
-    /// Prior non-system messages, excluding the current user message. None = all that fit.
+    /// Prior conversation messages, excluding the current user and pinned initial message. None = all that fit.
     pub keep_last_messages: Option<usize>,
     pub context_tokens: Option<usize>,
     pub overflow: Overflow,
@@ -52,7 +55,7 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { thinking: false, keep_reasoning: false, keep_last_messages: None,
+        Self { initial_message: String::new(), use_system_role: false, thinking: false, keep_reasoning: false, keep_last_messages: None,
             context_tokens: None, overflow: Overflow::Trim, max_tokens: 512,
             temperature: 0.7, top_k: 40, top_p: 0.9, seed: 0,
             speech_part: SpeechPart::Final, speech_tag: "say".into() }
@@ -156,14 +159,24 @@ pub fn select_speech(parts: &Parts, options: &Options) -> String {
 fn render(messages: &[Message], options: &Options) -> Result<String> {
     if messages.last().is_none_or(|m| m.role != "user") { bail!("chat must end with a user message"); }
     let mut prompt = String::new();
+    // Keep the prompt pinned independently of history trimming. A real system
+    // role is opt-in because it can disrupt this speech-trained model's replies.
+    let legacy = messages.first().filter(|m| m.role == "system").map_or("", |m| m.content.trim());
+    let initial = [options.initial_message.trim(), legacy].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+    if !initial.is_empty() {
+        let role = if options.use_system_role { "system" } else { "user" };
+        prompt.push_str(&format!("<|im_start|>{role}\n{initial}<|im_end|>\n"));
+    }
     for (index, message) in messages.iter().enumerate() {
         if !matches!(message.role.as_str(), "system" | "user" | "assistant") || (message.role == "system" && index != 0) {
-            bail!("use system only as the first message, followed by user/assistant messages");
+            bail!("use user/assistant messages; a legacy system entry may only appear first and uses the configured prompt role");
         }
         if message.role == "user" && message.content.trim().is_empty() { bail!("user message is empty"); }
-        if message.role == "system" && message.content.trim().is_empty() { continue; }
+        if message.role == "system" { continue; }
         let content = if message.role == "assistant" {
-            let parsed = split_response(&message.content, false);
+            let parsed = if let Some(reasoning) = &message.reasoning_content {
+                Parts { final_text: message.content.clone(), reasoning: reasoning.clone(), reasoning_complete: message.reasoning_complete }
+            } else { split_response(&message.content, false) };
             let reasoning = message.reasoning_content.as_deref().unwrap_or(&parsed.reasoning);
             if options.keep_reasoning && message.reasoning_complete && parsed.reasoning_complete && !reasoning.is_empty() {
                 format!("<think>\n{reasoning}\n</think>\n\n{}", parsed.final_text)
@@ -193,13 +206,14 @@ pub struct Usage {
 #[derive(Serialize)]
 pub struct Reply {
     pub content: String, pub reasoning_content: String, pub reasoning_complete: bool,
+    pub reasoning_unseparated: bool,
     pub speech_text: String, pub raw_content: String, pub finish_reason: String,
     pub usage: Usage,
 }
 impl Reply {
     pub fn message(&self) -> Message {
         Message { role: "assistant".into(), content: self.content.clone(),
-            reasoning_content: (!self.reasoning_content.is_empty()).then(|| self.reasoning_content.clone()),
+            reasoning_content: Some(self.reasoning_content.clone()),
             reasoning_complete: self.reasoning_complete }
     }
 }
@@ -221,7 +235,7 @@ fn prepare(messages: &[Message], options: &Options, tok: &Tokenizer, capacity: u
         let ids = tok.encode(prompt, false).map_err(|e| anyhow!("tokenizer: {e}"))?.get_ids().to_vec();
         if ids.len() <= limit - options.max_tokens { return Ok((ids, messages.len() - kept.len(), limit)); }
         if matches!(options.overflow, Overflow::Error) || drop_turn(&mut kept) == 0 {
-            bail!("prompt needs {} tokens plus {} response tokens; context budget is {limit}; shorten the current message/system or increase the context", ids.len(), options.max_tokens);
+            bail!("prompt needs {} tokens plus {} response tokens; context budget is {limit}; shorten the current or initial message, or increase the context", ids.len(), options.max_tokens);
         }
     }
 }
@@ -256,10 +270,11 @@ impl crate::tts::Tts {
         }
         let raw = self.tok.decode(&generated, false).map_err(|e| anyhow!("decode: {e}"))?;
         let parts = split_response(&raw, options.thinking);
+        let reasoning_unseparated = !parts.reasoning_complete && parts.final_text.is_empty() && !parts.reasoning.is_empty();
         let speech_text = select_speech(&parts, options);
         let completed = generated.len() + usize::from(finish == "stop");
         Ok(Reply { content: parts.final_text, reasoning_content: parts.reasoning,
-            reasoning_complete: parts.reasoning_complete, speech_text, raw_content: raw,
+            reasoning_complete: parts.reasoning_complete, reasoning_unseparated, speech_text, raw_content: raw,
             finish_reason: finish.into(), usage: Usage { prompt_tokens: ids.len(), completion_tokens: completed,
                 total_tokens: ids.len() + completed, dropped_messages: dropped, context_tokens: limit } })
     }
