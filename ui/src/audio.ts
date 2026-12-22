@@ -61,6 +61,59 @@ export function fmtTime(s: number): string {
   return `${m}:${(s - m * 60).toFixed(1).padStart(4, "0")}`;
 }
 
+/** Streaming silence compression with 10 ms analysis and bounded lookahead.
+ * Quiet gaps >= 800 ms retain 150 ms at each end. Short pauses are unchanged.
+ * Both a low peak and low RMS are required, to preserve quiet speech and breaths.
+ */
+export class SilenceShortener {
+  private frameSize = Math.round(SAMPLE_RATE * 0.01);
+  private carry = new Int16Array();
+  private quiet: Int16Array[] = [];
+  private compressed = false;
+
+  push(pcm: Int16Array, last = false): Int16Array {
+    const joined = new Int16Array(this.carry.length + pcm.length);
+    joined.set(this.carry); joined.set(pcm, this.carry.length);
+    const output: Int16Array[] = [];
+    let offset = 0;
+    for (; offset + this.frameSize <= joined.length || (last && offset < joined.length); offset += this.frameSize) {
+      const frame = joined.slice(offset, Math.min(joined.length, offset + this.frameSize));
+      let peak = 0, squares = 0;
+      for (const sample of frame) { peak = Math.max(peak, Math.abs(sample)); squares += sample * sample; }
+      if (peak <= 128 && squares / frame.length <= 64 * 64) {
+        this.quiet.push(frame);
+        if (!this.compressed && this.quiet.length >= 80 && frame.length === this.frameSize) {
+          output.push(...this.quiet.slice(0, 15));
+          this.quiet = this.quiet.slice(-15);
+          this.compressed = true;
+        } else if (this.compressed && this.quiet.length > 15) this.quiet.shift();
+      } else {
+        output.push(...this.quiet, frame);
+        this.quiet = [];
+        this.compressed = false;
+      }
+    }
+    this.carry = joined.slice(Math.min(offset, joined.length));
+    if (last) { output.push(...this.quiet); this.quiet = []; this.compressed = false; }
+    const result = new Int16Array(output.reduce((n, frame) => n + frame.length, 0));
+    let at = 0;
+    for (const frame of output) { result.set(frame, at); at += frame.length; }
+    return result;
+  }
+}
+
+/** The same processing for a complete mono 16-bit clip. */
+export function shortenSilences(pcm: Uint8Array): Uint8Array {
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  const samples = new Int16Array(pcm.length >> 1);
+  for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true);
+  const result = new SilenceShortener().push(samples, true);
+  const bytes = new Uint8Array(result.length * 2);
+  const out = new DataView(bytes.buffer);
+  for (let i = 0; i < result.length; i++) out.setInt16(i * 2, result[i], true);
+  return bytes;
+}
+
 /** Streams a /v1/speak response through Web Audio as it arrives, and can be stopped. */
 export class StreamPlayer {
   private sources = new Set<AudioBufferSourceNode>();
@@ -72,6 +125,7 @@ export class StreamPlayer {
   /** Chunks held back until enough audio is buffered to play through without stalling. */
   private pending: Int16Array[] = [];
   private playing = false;
+  private silence = new SilenceShortener();
   private t0 = performance.now();
   /** Seconds of audio buffered before playback starts, once known (for display). */
   startedAfter = 0;
@@ -86,7 +140,21 @@ export class StreamPlayer {
     private estSeconds = 0,
     private onStart: () => void = () => {},
     private bufferSeconds?: number,
+    private shortenQuiet = true,
   ) {}
+
+  private accept(pcm: Int16Array, last = false) {
+    const processed = this.shortenQuiet ? this.silence.push(pcm, last) : pcm;
+    if (processed.length) {
+      const bytes = new Uint8Array(processed.length * 2);
+      const view = new DataView(bytes.buffer);
+      for (let i = 0; i < processed.length; i++) view.setInt16(i * 2, processed[i], true);
+      this.chunks.push(bytes);
+      this.samples += processed.length;
+      this.onChunk(processed);
+    }
+    this.feed(processed, last);
+  }
 
   /** Audio seconds that must be buffered before starting, given the generation speed measured so far. */
   private needed(): number {
@@ -185,17 +253,14 @@ export class StreamPlayer {
       }
       if (!buf.length) continue;
       const own = buf.slice();
-      this.chunks.push(own);
       const view = new DataView(own.buffer);
       const n = own.length / 2;
       const pcm = new Int16Array(n);
       for (let i = 0; i < n; i++) pcm[i] = view.getInt16(i * 2, true);
-      this.samples += n;
-      this.onChunk(pcm);
-      this.feed(pcm);
+      this.accept(pcm);
     }
     this.reader = null;
-    this.feed(new Int16Array(), true);
+    this.accept(new Int16Array(), true);
     const pcm = new Uint8Array(this.chunks.reduce((a, c) => a + c.length, 0));
     let o = 0;
     for (const c of this.chunks) {

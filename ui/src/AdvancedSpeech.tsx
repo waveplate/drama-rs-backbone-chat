@@ -7,15 +7,16 @@ export interface AdvancedSpeechSettings {
   streamChunk: string;
   bufferSeconds: string;
   keepStalled: boolean;
+  shortenSilences: boolean;
 }
 
-export const DEFAULT_ADVANCED: AdvancedSpeechSettings = { maxFrames: "", firstChunk: "", streamChunk: "", bufferSeconds: "", keepStalled: true };
+export const DEFAULT_ADVANCED: AdvancedSpeechSettings = { maxFrames: "", firstChunk: "", streamChunk: "", bufferSeconds: "", keepStalled: true, shortenSilences: true };
 
 export function AdvancedSpeech(props: { value: AdvancedSpeechSettings; onChange: (value: AdvancedSpeechSettings) => void }) {
   const update = <K extends keyof AdvancedSpeechSettings>(key: K, value: AdvancedSpeechSettings[K]) => props.onChange({ ...props.value, [key]: value });
   return (
-    <details class="border-t border-ink-750 pt-3">
-      <summary class={`${sectionLabel} cursor-pointer`}>Advanced speech</summary>
+    <section class="border-t border-ink-750 pt-3" aria-label="Advanced speech">
+      <h3 class={sectionLabel}>Advanced speech</h3>
       <p class="mb-3 text-xs leading-snug text-ink-500">Blank numeric fields use server defaults. Applies to Script and Chat.</p>
       <label class="mb-3 block">
         <span class="mb-1 block text-ink-300">Maximum audio frames</span>
@@ -37,6 +38,6 @@ export function AdvancedSpeech(props: { value: AdvancedSpeechSettings; onChange:
         <span class="mt-1 block text-xs text-ink-500">Blank adapts to generation speed. Zero starts immediately; a larger buffer helps avoid gaps.</span>
       </label>
       <Toggle label="Keep stalled attempts" hint="Play chunks immediately, including any attempt that needs a retry. Disable to hold each sentence until it finishes cleanly." checked={props.value.keepStalled} onChange={(v) => update("keepStalled", v)} />
-    </details>
+    </section>
   );
 }

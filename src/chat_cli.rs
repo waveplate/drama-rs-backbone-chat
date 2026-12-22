@@ -14,12 +14,18 @@ pub(crate) struct Command {
     prompt: Option<String>,
     #[arg(long)]
     interactive: bool,
-    /// Pinned system-prompt text; sent as a user message unless --use-system-role is enabled.
+    /// Pinned assistant instructions; --use-system-role sends a real system message.
     #[arg(long = "system", visible_alias = "initial-message", default_value = "")]
     initial_message: String,
+    /// Prefill the beginning of each answer, for example '['. Requires thinking off.
+    #[arg(long, default_value = "")]
+    generation_prefix: String,
     /// Send the prompt with the real system role. Can cause unusual replies or refusals with DRAMA.
     #[arg(long)]
     use_system_role: bool,
+    /// Add experimental USER:/ASSISTANT: labels to the prompt (off by default).
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+    role_guard: bool,
     #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
     thinking: bool,
     #[arg(long)]
@@ -68,6 +74,8 @@ pub(crate) struct Command {
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
         let mut options = Options { initial_message: self.initial_message, use_system_role: self.use_system_role,
+            generation_prefix: self.generation_prefix,
+            role_guard: self.role_guard,
             thinking: self.thinking, keep_reasoning: self.keep_reasoning,
             keep_last_messages: self.keep_last_messages, context_tokens: self.context_tokens,
             overflow: self.context_overflow, max_tokens: self.max_tokens, temperature: self.text_temperature,

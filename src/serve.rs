@@ -20,15 +20,16 @@
 //! - `GET /`: a web UI for all of the above (built from `ui/` and embedded). `GET /openapi.json`: the API as
 //!   OpenAPI 3.1, and `GET /docs` renders it (Scalar, loaded from a CDN).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, Result};
-use ntex::http::StatusCode;
+use ntex::http::{Method, StatusCode};
 use ntex::util::{Bytes, Stream};
 use ntex::web::{self, App, HttpRequest, HttpResponse, HttpServer};
+use ntex::web::middleware::DefaultHeaders;
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
@@ -54,6 +55,8 @@ pub struct Defaults {
 struct SpeakRequest {
     text: String,
     voice: Option<String>,
+    /// Browser-scoped identity for reusing an unreferenced voice across requests.
+    voice_session: Option<String>,
     /// Several voices for multi-speaker text: `["alice", "bob"]` makes alice speaker 0 and bob speaker 1, or
     /// `{"0": "alice", "3": "bob"}` picks the speaker numbers
     voices: Option<serde_json::Value>,
@@ -218,8 +221,35 @@ fn resolve_voices(req: &SpeakRequest, voices: &HashMap<String, Reference>) -> Re
     Ok(refs)
 }
 
+/// A bounded cache, independent of registered voices and isolated by browser session.
+#[derive(Default)]
+struct DefaultVoices(VecDeque<(String, Reference)>);
+
+impl DefaultVoices {
+    fn session(req: &SpeakRequest) -> Option<&str> {
+        req.voice_session.as_deref().filter(|_| req.voice.is_none() && req.voices.is_none()
+            && !req.text.contains("<|speaker:"))
+    }
+
+    fn get(&mut self, session: &str) -> Option<Reference> {
+        let index = self.0.iter().position(|(key, _)| key == session)?;
+        let entry = self.0.remove(index)?;
+        let reference = entry.1.clone();
+        self.0.push_back(entry);
+        Some(reference)
+    }
+
+    fn remember(&mut self, session: &str, reference: Reference) {
+        // Keep the original anchor rather than cloning each subsequent clone.
+        if self.0.iter().any(|(key, _)| key == session) { return; }
+        if self.0.len() == 64 { self.0.pop_front(); }
+        self.0.push_back((session.to_owned(), reference));
+    }
+}
+
 /// The engine thread: runs jobs one at a time.
 fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaults, jobs: std_mpsc::Receiver<Job>) {
+    let mut default_voices = DefaultVoices::default();
     for job in jobs {
         match job {
             Job::Chat { messages, options, cancel, done } => {
@@ -244,13 +274,17 @@ fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaul
                 let _ = done.send(r);
             }
             Job::Speak { req, out, started } => {
-                let refs = match resolve_voices(&req, &voices) {
+                let mut refs = match resolve_voices(&req, &voices) {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = started.send(Err(e));
                         continue;
                     }
                 };
+                let session = DefaultVoices::session(&req);
+                if let Some(reference) = session.and_then(|key| default_voices.get(key)) {
+                    refs.push(reference);
+                }
                 let d = defaults;
                 let opts = SpeakOpts {
                     params: SampleParams {
@@ -271,12 +305,19 @@ fn worker(mut tts: Tts, mut voices: HashMap<String, Reference>, defaults: Defaul
                     out.send(Ok(to_pcm16(audio))).map_err(|_| anyhow!("client went away"))
                 };
                 match tts.speak(&req.text, &refs, &opts, sink) {
-                    Ok(s) => eprintln!(
-                        "spoke {:.2}s of audio in {:.2}s ({} chars)",
-                        s.audio.len() as f64 / SAMPLE_RATE as f64,
-                        s.elapsed.as_secs_f64(),
-                        req.text.chars().count()
-                    ),
+                    Ok(s) => {
+                        if let Some(key) = session {
+                            if let Some(reference) = s.generated_references.into_iter().next() {
+                                default_voices.remember(key, reference);
+                            }
+                        }
+                        eprintln!(
+                            "spoke {:.2}s of audio in {:.2}s ({} chars)",
+                            s.audio.len() as f64 / SAMPLE_RATE as f64,
+                            s.elapsed.as_secs_f64(),
+                            req.text.chars().count()
+                        );
+                    }
                     Err(e) => {
                         eprintln!("speak failed: {e:#}");
                         let _ = out.send(Err(std::io::Error::other(e.to_string())));
@@ -358,6 +399,17 @@ fn error(status: StatusCode, msg: impl std::fmt::Display) -> HttpResponse {
     HttpResponse::builder(status).content_type("text/plain; charset=utf-8").body(format!("{msg}\n"))
 }
 
+/// Credential-free browser clients may run on a different host or port.
+fn cors_headers() -> DefaultHeaders {
+    DefaultHeaders::new()
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-headers", "content-type")
+        .header("access-control-max-age", "3600")
+}
+
+async fn cors_preflight() -> HttpResponse { HttpResponse::NoContent().build() }
+
 async fn speak(jobs: std_mpsc::Sender<Job>, req: HttpRequest, body: Bytes) -> HttpResponse {
     let query = web::types::Query::<SpeakQuery>::from_query(req.query_string()).ok();
     let is_json = req.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("json"))
@@ -381,6 +433,9 @@ async fn speak(jobs: std_mpsc::Sender<Job>, req: HttpRequest, body: Bytes) -> Ht
     }
     if sreq.text.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "no text");
+    }
+    if sreq.voice_session.as_ref().is_some_and(|key| key.is_empty() || key.len() > 64) {
+        return error(StatusCode::BAD_REQUEST, "voice_session must be 1–64 bytes");
     }
     if [sreq.max_new, sreq.first_chunk, sreq.stream_chunk].contains(&Some(0)) {
         return error(StatusCode::BAD_REQUEST, "max_new, first_chunk and stream_chunk must be positive");
@@ -508,18 +563,24 @@ async fn serve(jobs: std_mpsc::Sender<Job>, addr: String, chat_enabled: bool, co
         // voice clips are uploaded whole: allow a few minutes of 48 kHz stereo 16-bit WAV
         let cfg = web::WebAppConfig::new().set_state(web::types::PayloadConfig::new(64 << 20));
         App::new()
+            .middleware(cors_headers())
             .with_config(cfg)
             .service(web::resource("/health").to(async || "ok\n"))
             .service(web::resource("/openapi.json").to(async || HttpResponse::Ok().content_type("application/json").body(openapi())))
             .service(web::resource("/docs").to(async || HttpResponse::Ok().content_type("text/html; charset=utf-8").body(DOCS_HTML)))
-            .service(web::resource("/v1/speak").route(web::post().to(move |req: HttpRequest, body: Bytes| speak(j1.clone(), req, body))))
+            .service(web::resource("/v1/speak")
+                .route(web::post().to(move |req: HttpRequest, body: Bytes| speak(j1.clone(), req, body)))
+                .route(web::method(Method::OPTIONS).to(cors_preflight)))
             .service(
                 web::resource("/v1/voices")
                     .route(web::post().to(move |req: HttpRequest, body: Bytes| add_voice(j2.clone(), req, body)))
-                    .route(web::get().to(move || list_voices(j3.clone()))),
+                    .route(web::get().to(move || list_voices(j3.clone())))
+                    .route(web::method(Method::OPTIONS).to(cors_preflight)),
             )
-            .service(web::resource("/v1/transcribe").route(web::post().to(transcribe_route)))
-            .service(web::resource("/v1/chat/completions").route(web::post().to(move |body: Bytes| chat::complete(j4.clone(), body))))
+            .service(web::resource("/v1/transcribe").route(web::post().to(transcribe_route))
+                .route(web::method(Method::OPTIONS).to(cors_preflight)))
+            .service(web::resource("/v1/chat/completions").route(web::post().to(move |body: Bytes| chat::complete(j4.clone(), body)))
+                .route(web::method(Method::OPTIONS).to(cors_preflight)))
             .service(web::resource("/v1/info").route(web::get().to(move || info(chat_enabled, context_tokens))))
             .default_service(web::get().to(ui))
     })
@@ -532,6 +593,72 @@ async fn serve(jobs: std_mpsc::Sender<Job>, addr: String, chat_enabled: bool, co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[ntex::test]
+    async fn cors_preflights_and_error_responses_work_from_another_origin() {
+        use ntex::web::test::{self, TestRequest};
+        let app = test::init_service(App::new().middleware(cors_headers()).service(
+            web::resource("/v1/speak")
+                .route(web::method(Method::OPTIONS).to(cors_preflight))
+                .route(web::post().to(async || error(StatusCode::BAD_REQUEST, "bad input")))
+        )).await;
+        let preflight = TestRequest::default().method(Method::OPTIONS).uri("/v1/speak")
+            .header("origin", "http://localhost:5278")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type").to_request();
+        let response = test::call_service(&app, preflight).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers().get("access-control-allow-origin").unwrap(), "*");
+        assert_eq!(response.headers().get("access-control-allow-headers").unwrap(), "content-type");
+        assert!(response.headers().get("access-control-allow-credentials").is_none());
+        let response = test::call_service(&app, TestRequest::post().uri("/v1/speak").to_request()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers().get("access-control-allow-origin").unwrap(), "*");
+    }
+
+    fn reference(text: &str) -> Reference {
+        Reference { transcript: text.into(), codes: vec![vec![1, 2]; 10] }
+    }
+
+    #[test]
+    fn default_voice_sessions_are_isolated_and_keep_the_original_anchor() {
+        let mut cache = DefaultVoices::default();
+        cache.remember("tab-a", reference("First voice."));
+        cache.remember("tab-b", reference("Another voice."));
+        cache.remember("tab-a", reference("A later clone must not replace the anchor."));
+        assert_eq!(cache.get("tab-a").unwrap().transcript, "First voice.");
+        assert_eq!(cache.get("tab-b").unwrap().transcript, "Another voice.");
+        assert!(cache.get("reset-key").is_none());
+    }
+
+    #[test]
+    fn default_voice_cache_evicts_the_least_recently_used_session() {
+        let mut cache = DefaultVoices::default();
+        for i in 0..64 { cache.remember(&i.to_string(), reference("Voice.")); }
+        cache.get("0");
+        cache.remember("new-tab", reference("New voice."));
+        assert_eq!(cache.0.len(), 64);
+        assert!(cache.get("1").is_none());
+        assert!(cache.get("0").is_some());
+        assert!(cache.get("new-tab").is_some());
+    }
+
+    #[test]
+    fn explicit_voices_and_speaker_tags_do_not_use_default_sessions() {
+        let mut req = SpeakRequest { text: "Hello.".into(), voice_session: Some("tab".into()), ..Default::default() };
+        assert_eq!(DefaultVoices::session(&req), Some("tab"));
+        req.voice = Some("alice".into());
+        assert!(DefaultVoices::session(&req).is_none());
+        req.voice = None;
+        req.voices = Some(serde_json::json!({"0": "alice"}));
+        assert!(DefaultVoices::session(&req).is_none());
+        req.voices = None;
+        req.text = "<|speaker:0|> Hello.".into();
+        assert!(DefaultVoices::session(&req).is_none());
+        req.text = "Hello.".into();
+        req.voice_session = None;
+        assert!(DefaultVoices::session(&req).is_none());
+    }
 
     #[test]
     fn sniffs_audio_extensions() {

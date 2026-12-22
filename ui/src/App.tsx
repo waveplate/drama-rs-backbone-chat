@@ -1,8 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import { info as fetchInfo, listVoices, speak, type Info, type SpeakRequest } from "./api";
-import { StreamPlayer, fmtTime, peaksOf, wavBlob } from "./audio";
+import { StreamPlayer, fmtTime, peaksOf, wavBlob, shortenSilences } from "./audio";
 import { VoiceDialog } from "./VoiceDialog";
 import { ChatPanel } from "./ChatPanel";
+import { ApiConnection } from "./ApiConnection";
+import { apiFetch, getApiBaseUrl, setApiBaseUrl } from "./connection";
 import { AdvancedSpeech, DEFAULT_ADVANCED, type AdvancedSpeechSettings } from "./AdvancedSpeech";
 import { SavedVoices } from "./SavedVoices";
 import { savedVoices, type SavedVoice } from "./voiceStore";
@@ -28,6 +30,7 @@ const TAGS = ["[laughs]", "[whispers]", "[sighs]", "[pause]", "[excited]", "[sad
 const DEFAULT_TEXT = "Hello! This is drama, speaking from your own GPU. [laughs] Pretty fast, right?";
 const STORE = "drama.ui.v2";
 let nextId = 0;
+const newVoiceSession = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16).padStart(8, "0")).join("");
 
 interface Saved {
   text: string;
@@ -39,6 +42,7 @@ interface Saved {
   seed: string;
   stream: boolean;
   split: boolean;
+  keepDefaultVoice: boolean;
   advanced: AdvancedSpeechSettings;
 }
 
@@ -72,12 +76,17 @@ export function App() {
   const [storedVoices, setStoredVoices] = createSignal<SavedVoice[]>([]);
   const [libraryError, setLibraryError] = createSignal("");
   const [info, setInfo] = createSignal<Info | null>(null);
-  const [online, setOnline] = createSignal(true);
+  const [online, setOnline] = createSignal(false);
+  const [apiBase, setApiBase] = createSignal(getApiBaseUrl());
+  const [connecting, setConnecting] = createSignal(false);
+  const [connectionError, setConnectionError] = createSignal("");
   const [text, setText] = createSignal(saved.text ?? DEFAULT_TEXT);
   const [voice, setVoice] = createSignal(saved.voice ?? "");
   const [cast, setCast] = createSignal<Record<number, string>>(saved.cast ?? {});
   const [stream, setStream] = createSignal(saved.stream ?? true);
   const [split, setSplit] = createSignal(saved.split ?? true);
+  const [keepDefaultVoice, setKeepDefaultVoice] = createSignal(saved.keepDefaultVoice ?? true);
+  const [voiceSession, setVoiceSession] = createSignal(newVoiceSession());
   const [temperature, setTemperature] = createSignal(saved.temperature ?? 1.0);
   const [topK, setTopK] = createSignal(saved.topK ?? 30);
   const [topP, setTopP] = createSignal(saved.topP ?? 0.9);
@@ -87,6 +96,7 @@ export function App() {
   const [elapsed, setElapsed] = createSignal(0);
   const [error, setError] = createSignal("");
   const [takes, setTakes] = createSignal<Take[]>([]);
+  const [showChatTakes, setShowChatTakes] = createSignal(false);
   const [live, setLive] = createSignal<Float32Array>(new Float32Array());
   const [liveSecs, setLiveSecs] = createSignal(0);
   const [dialog, setDialog] = createSignal<{ file: File | null; saved?: SavedVoice } | null>(null);
@@ -100,20 +110,51 @@ export function App() {
   let ta!: HTMLTextAreaElement;
   let back!: HTMLDivElement;
   let touched = false;
+  let connectionInput!: HTMLInputElement;
+  let connectionGeneration = 0;
+  let connectionChange = 0;
 
   const speakers = createMemo(() => speakersIn(text()));
   const chars = createMemo(() => text().replace(/<\|speaker:\d+\|>/g, "").length);
   const estSeconds = () => chars() / 14;
   const segments = createMemo(() => tokens(text()));
 
-  const refresh = () =>
-    listVoices()
-      .then(setVoices)
-      .catch((e) => setError(`Could not list voices: ${e.message}`));
-  const refreshInfo = () =>
-    fetchInfo()
-      .then(setInfo)
-      .catch(() => {});
+  const refresh = async () => {
+    const base = getApiBaseUrl();
+    try { const names = await listVoices(); if (base === getApiBaseUrl()) setVoices(names); }
+    catch (e: any) { if (base === getApiBaseUrl()) setError(`Could not list voices: ${e.message}`); }
+  };
+  async function refreshConnection(): Promise<boolean> {
+    const generation = ++connectionGeneration;
+    try {
+      const signal = AbortSignal.timeout(10000);
+      const [health, details, names] = await Promise.all([
+        apiFetch("/health", { signal, cache: "no-store" }), fetchInfo(signal), listVoices(signal),
+      ]);
+      if (generation !== connectionGeneration) return false;
+      if (!health.ok) throw new Error(`Health check returned HTTP ${health.status}.`);
+      setInfo(details); setVoices(names); setOnline(true); setConnectionError("");
+      return true;
+    } catch (e: any) {
+      if (generation !== connectionGeneration) return false;
+      setOnline(false); setInfo(null); setVoices([]);
+      setConnectionError(`Cannot connect to Drama: ${e.message ?? e}. Check the API URL and cross-origin access.`);
+      return false;
+    }
+  }
+  async function connectTo(value: string) {
+    const change = ++connectionChange;
+    const previous = getApiBaseUrl(), next = setApiBaseUrl(value);
+    setApiBase(next); setConnecting(true); setConnectionError("");
+    if (next !== previous) {
+      stopAll(); setInfo(null); setVoices([]); setOnline(false); setError("");
+      setVoice(""); setCast({}); setVoiceSession(newVoiceSession());
+    }
+    try {
+      const connected = await refreshConnection();
+      if (change === connectionChange && !connected) throw new Error(connectionError() || "Connection failed.");
+    } finally { if (change === connectionChange) setConnecting(false); }
+  }
   const refreshSaved = async () => {
     try {
       setStoredVoices(await savedVoices());
@@ -124,7 +165,7 @@ export function App() {
   };
 
   createEffect(
-    () => JSON.stringify({ text: text(), voice: voice(), cast: cast(), temperature: temperature(), topK: topK(), topP: topP(), seed: seed(), stream: stream(), split: split(), advanced: advanced() }),
+    () => JSON.stringify({ text: text(), voice: voice(), cast: cast(), temperature: temperature(), topK: topK(), topP: topP(), seed: seed(), stream: stream(), split: split(), keepDefaultVoice: keepDefaultVoice(), advanced: advanced() }),
     (json) => {
       try {
         localStorage.setItem(STORE, json);
@@ -133,20 +174,11 @@ export function App() {
   );
 
   onSettled(() => {
-    refresh();
-    refreshInfo();
+    void refreshConnection();
     refreshSaved();
-    const ping = () =>
-      fetch("/health")
-        .then((r) => {
-          const wasOffline = !online();
-          setOnline(r.ok);
-          if (r.ok && (wasOffline || (!busy() && !chatBusy() && !dialog()))) {
-            refresh();
-            if (wasOffline || !info()) refreshInfo();
-          }
-        })
-        .catch(() => setOnline(false));
+    const ping = () => {
+      if (!busy() && !chatBusy() && !dialog() && !connecting()) void refreshConnection();
+    };
     const timer = setInterval(ping, 8000);
     const key = (e: KeyboardEvent) => {
       // Playback may outlast generation, and previews can play while a voice dialog is open.
@@ -164,6 +196,8 @@ export function App() {
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
+      connectionGeneration++;
+      connectionChange++;
       window.removeEventListener("keydown", key);
       stopAll();
       void ctx?.close().catch(() => {});
@@ -187,6 +221,7 @@ export function App() {
       for (const n of tags) if (cast()[n]) map[String(n)] = cast()[n];
       if (Object.keys(map).length) req.voices = map;
     } else if (voice()) req.voice = voice();
+    if (keepDefaultVoice() && !req.voice && !req.voices && !speakersIn(script).length) req.voice_session = voiceSession();
     return req;
   }
 
@@ -256,7 +291,7 @@ export function App() {
           carry = all.slice(i);
           setLive(Float32Array.from(bins));
           setLiveSecs(player!.samples / 44100);
-        }, Math.max(2, req.text.replace(/<\|speaker:\d+\|>/g, "").length / 14), () => setBusy("streaming"), bufferSeconds);
+        }, Math.max(2, req.text.replace(/<\|speaker:\d+\|>/g, "").length / 14), () => setBusy("streaming"), bufferSeconds, advanced().shortenSilences);
         try {
           pcm = await player.play(res);
         } catch (e: any) {
@@ -271,12 +306,13 @@ export function App() {
         }
       } else {
         pcm = new Uint8Array(await res.arrayBuffer()).subarray(44);
+        if (advanced().shortenSilences) pcm = shortenSilences(pcm);
         if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
         if (chat && pcm.length) {
           ctx ??= new AudioContext({ sampleRate: 44100 });
           await ctx.resume();
           if (abort.signal.aborted) throw new DOMException("Stopped", "AbortError");
-          player = new StreamPlayer(ctx, () => {});
+          player = new StreamPlayer(ctx, () => {}, 0, () => {}, undefined, false);
           await player.play(new Response(wavBlob(pcm)));
         }
       }
@@ -353,6 +389,7 @@ export function App() {
   );
 
   const status = () => {
+    if (connecting()) return { cls: "bg-warn animate-pulse", label: "Connecting…" };
     if (!online()) return { cls: "bg-rec shadow-[0_0_8px_var(--color-rec)]", label: "Server offline" };
     switch (busy()) {
       case "waiting":
@@ -372,7 +409,7 @@ export function App() {
   return (
     <div class="flex min-h-full flex-col lg:h-full">
       {/* ---- top bar ---- */}
-      <header class="flex h-12 flex-none items-center gap-4 border-b border-ink-750 bg-ink-900 px-4">
+      <header class="flex min-h-12 flex-none flex-wrap items-center gap-2 border-b border-ink-750 bg-ink-900 px-4 py-2">
         <div class="flex items-center gap-2.5">
           <Logo size={24} />
           <span class="text-[15px] font-semibold tracking-tight text-ink-100">drama</span>
@@ -381,7 +418,7 @@ export function App() {
           </Show>
         </div>
         <div class="flex-1" />
-        <div class="flex items-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center gap-2">
           <span class="inline-flex h-6 items-center gap-1.5 rounded-full border border-ink-700 bg-ink-850 px-2.5 text-xs text-ink-300">
             <span class={`${dot} ${status().cls}`} /> {status().label}
           </span>
@@ -405,7 +442,8 @@ export function App() {
               </span>
             </Show>
           </Show>
-          <a class={`${btnGhost} !h-7 !text-xs`} href="/docs" target="_blank">
+          <button class={`${btnGhost} !h-7 !text-xs`} onClick={() => { const details = connectionInput?.closest("details"); if (details) details.open = true; connectionInput?.scrollIntoView({ block: "center" }); connectionInput?.focus(); }}>Connection</button>
+          <a class={`${btnGhost} !h-7 !text-xs`} href={`${apiBase()}/docs`} target="_blank" rel="noreferrer">
             <Icon name="book" size={13} /> API
           </a>
         </div>
@@ -566,7 +604,8 @@ export function App() {
             </div>
           </section>
 
-          <section class={`${panel} min-h-[200px] flex-1`}>
+          <Show when={view() === "chat"}><button class={`${btnGhost} ${btnSm} self-start`} onClick={() => setShowChatTakes((v) => !v)}>{showChatTakes() ? "Hide" : "Show"} takes ({takes().length})</button></Show>
+          <section class={`${panel} min-h-[200px] flex-1`} style={{ display: view() === "chat" && !showChatTakes() ? "none" : undefined }}>
             <div class={panelHead}>
               <span class={panelTitle}>Takes</span>
               <span class="font-mono text-[11px] text-ink-500">{takes().length}</span>
@@ -711,8 +750,13 @@ export function App() {
               <div class={sectionLabel}>Output</div>
               <Toggle label="Play while generating" hint="Stream audio as soon as it is ready." checked={stream()} onChange={setStream} />
               <Toggle label="Sentence by sentence" hint="Steadier voice and no stalls on long text." checked={split()} onChange={setSplit} />
+              <Toggle label="Shorten long silences" hint="Reduce near-silent gaps over 0.8 seconds to about 0.3 seconds in playback and saved takes." checked={advanced().shortenSilences} onChange={(v) => setAdvanced((s) => ({ ...s, shortenSilences: v }))} />
+              <Toggle label="Keep default voice" hint="Reuse the first completed utterance as a voice reference across messages in this tab. A fixed seed alone does not fix the speaker." checked={keepDefaultVoice()} onChange={setKeepDefaultVoice} />
+              <button class={`${btnGhost} ${btnSm} mt-1`} disabled={!!busy() || chatBusy() || !keepDefaultVoice()} onClick={() => setVoiceSession(newVoiceSession())}>Reset default voice</button>
+              <p class="mt-1 text-xs leading-snug text-ink-500">Applies when Default voice is selected, without speaker tags. Reset, reload or a server restart starts a new voice; named voices use their own references.</p>
             </div>
             <AdvancedSpeech value={advanced()} onChange={setAdvanced} />
+            <details open={!online()}><summary class={`${sectionLabel} cursor-pointer`}>Connection</summary><div class="mt-3"><ApiConnection value={apiBase()} online={online()} disabled={!!busy() || chatBusy() || !!dialog()} error={connectionError()} onConnect={connectTo} inputRef={(element) => { connectionInput = element; }} /></div></details>
           </div>
         </aside>
       </div>

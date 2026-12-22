@@ -56,6 +56,9 @@ pub struct Spoken {
     pub segments: usize,
     pub first_audio: Option<Duration>,
     pub elapsed: Duration,
+    /// Clean generated utterances for speakers that had no supplied reference.
+    /// These can anchor the same voice in a later request without re-encoding audio.
+    pub generated_references: Vec<Reference>,
 }
 
 /// Raw f32 audio to the default output through PipeWire.
@@ -301,7 +304,7 @@ impl Tts {
                         }
                     }
                     if let Some(sp) = prompt::sole_speaker(seg) {
-                        if opts.split && !stalled && !seg_frames.is_empty() && !voiced.contains(&sp) {
+                        if !stalled && seg_frames.len() < opts.max_new && !seg_frames.is_empty() && !voiced.contains(&sp) {
                             let codes = (0..ncb).map(|c| seg_frames.iter().map(|f| f[1 + c]).collect()).collect();
                             voices.push(Reference { transcript: seg.clone(), codes });
                             voiced.push(sp);
@@ -309,14 +312,15 @@ impl Tts {
                     }
                     frames.extend(seg_frames);
                 }
-                Ok((frames, prompt_rows, first_prompt, segments.len()))
+                let generated_references = voices.into_iter().skip(refs.len()).collect();
+                Ok((frames, prompt_rows, first_prompt, segments.len(), generated_references))
             })();
             drop(tx);
             let decoded = worker.join().map_err(|_| anyhow!("codec thread panicked"))?;
             Ok((gen?, decoded?))
         })?;
-        let ((frames, prompt_rows, prompt, segments), (audio, first_audio)) = (gen, decoded);
-        Ok(Spoken { audio, frames, prompt_rows, prompt, segments, first_audio, elapsed: t0.elapsed() })
+        let ((frames, prompt_rows, prompt, segments, generated_references), (audio, first_audio)) = (gen, decoded);
+        Ok(Spoken { audio, frames, prompt_rows, prompt, segments, first_audio, elapsed: t0.elapsed(), generated_references })
     }
 }
 

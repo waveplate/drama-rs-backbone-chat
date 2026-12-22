@@ -1,7 +1,10 @@
 import { For, Show, createEffect, createSignal, onSettled } from "solid-js";
 import type { Info } from "./api";
-import { completeChat, loadChatSettings, saveChatSettings, type ChatMessage, type ChatSettings, type SpeechPart } from "./chat";
+import { completeChat, editedMessage, historyForResend, loadChatSettings, prepareSpeech, saveChatSettings, speechText, validateSpeechSettings, type ChatMessage, type ChatSettings, type SpeechPart } from "./chat";
 import { ChatMessageView } from "./ChatMessageView";
+import { AdvancedChatSpeech } from "./AdvancedChatSpeech";
+import { PromptLibrary } from "./PromptLibrary";
+import { formatSystemPrompt } from "./promptStore";
 import { btnGhost, btnLg, btnPrimary, btnSm, btnStop, dot, errorBox, input, kbd, panel, panelHead, panelTitle, sectionLabel, textarea } from "./styles";
 import { Icon, Toggle } from "./ui";
 
@@ -31,7 +34,15 @@ export function ChatPanel(props: {
   let previousLast: ChatMessage | undefined;
 
   const locked = () => !!phase() || props.speechBusy;
-  const unavailable = () => !props.online || !props.localChat || props.localChat.enabled === false;
+  const unavailableReason = () => !props.online ? "Cannot reach the Drama server. Check Connection settings."
+    : !props.localChat ? "Checking chat availability…" : props.localChat.enabled === false
+    ? "Chat is disabled on this server. Restart drama serve with --chat to enable replies." : "";
+  const unavailable = () => !!unavailableReason();
+  const latestSpeech = () => {
+    const message = messages().filter((m) => m.role === "assistant").at(-1);
+    const config = settings().speechPart === "none" ? { ...settings(), speechPart: "final" as const } : settings();
+    return message ? speechText(message, config) : "";
+  };
   const update = <K extends keyof ChatSettings>(key: K, value: ChatSettings[K]) => setSettings((s) => ({ ...s, [key]: value }));
 
   createEffect(() => settings(), saveChatSettings);
@@ -82,12 +93,20 @@ export function ChatPanel(props: {
     setDeleted(null);
   }
 
-  function updateMessage(message: ChatMessage, content: string) {
+  function updateMessage(message: ChatMessage, content: string, resend: boolean) {
     if (locked() || !content.trim()) return;
-    const updated: ChatMessage = { ...message, content,
-      reasoning_content: "", reasoning_complete: true, reasoning_unseparated: false,
-      raw_content: undefined, finish_reason: undefined };
+    if (resend && message.role === "user") return resendMessage(message, content);
+    const updated = editedMessage(message, content);
     editHistory(messages().map((m) => m === message ? updated : m));
+    if (resend) {
+      try { void speakAgain(prepareSpeech(speechText(updated, settings()), settings())); }
+      catch (e: any) { setError(e.message ?? String(e)); }
+    }
+  }
+
+  function resendMessage(message: ChatMessage, content = message.content) {
+    if (locked() || unavailable()) return;
+    void generateReply(historyForResend(messages(), message, content));
   }
 
   async function readAloud(text: string) {
@@ -101,18 +120,26 @@ export function ChatPanel(props: {
     const content = draft().trim();
     if (!again && !content) return;
     const conversation: ChatMessage[] = again ? [...messages()] : [...messages(), { role: "user", content }];
+    await generateReply(conversation, !again);
+  }
+
+  async function generateReply(conversation: ChatMessage[], clearDraft = false) {
     if (conversation.at(-1)?.role !== "user") return;
     const config = { ...settings() };
+    if (config.autoSpeak && config.speechPart !== "none") {
+      try { validateSpeechSettings(config); }
+      catch (e: any) { setError(e.message ?? String(e)); return; }
+    }
     const abort = new AbortController();
     if (config.autoSpeak) props.onPrepareAudio();
     controller = abort;
     setError("");
     setRetry(false);
+    setUsage("");
+    setDeleted(null);
     setPhase("thinking");
-    if (!again) {
-      setMessages(conversation);
-      setDraft("");
-    }
+    setMessages(conversation);
+    if (clearDraft) setDraft("");
     let received = false;
     try {
       const reply = await completeChat(config, conversation, abort.signal, props.localChat);
@@ -121,7 +148,7 @@ export function ChatPanel(props: {
       setMessages([...conversation, reply.message]);
       const u = reply.usage;
       setUsage(u ? `${u.prompt_tokens} prompt + ${u.completion_tokens} response tokens${u.dropped_messages ? `; ${u.dropped_messages} old messages omitted from context` : ""}; finish=${reply.finishReason}` : `finish=${reply.finishReason}`);
-      if (config.autoSpeak) await readAloud(reply.speechText);
+      if (config.autoSpeak) await readAloud(prepareSpeech(reply.speechText, config));
     } catch (e: any) {
       if (e.name !== "AbortError") setError(`${received ? "Speech synthesis failed" : "Chat request failed"}: ${e.message ?? e}`);
       setRetry(!received);
@@ -197,16 +224,15 @@ export function ChatPanel(props: {
         <div class="p-5 sm:p-7">
           <fieldset class="grid gap-3 sm:grid-cols-2" disabled={locked()}>
             <div class="sm:col-span-2">
+              <label class="mb-5 block"><span class={sectionLabel}>Instructions for all voices</span><textarea class={textarea} rows={8} aria-label="Instructions for all voices" value={settings().genericInstructions} onInput={(e) => update("genericInstructions", e.currentTarget.value)} /></label>
+              <PromptLibrary value={settings().initialMessage} disabled={locked()} onLoad={(text) => update("initialMessage", text)} />
               <label class="block">
-                <span class={sectionLabel}>System prompt</span>
-                <textarea class={textarea} rows={2} value={settings().initialMessage} onInput={(e) => update("initialMessage", e.currentTarget.value)} placeholder="Optional instructions before the conversation" />
+                <span class={sectionLabel}>Voice / character instructions</span>
+                <textarea class={textarea} rows={5} aria-label="Voice instructions" value={settings().initialMessage} onInput={(e) => update("initialMessage", e.currentTarget.value)} placeholder="Personality, accent, and style for this voice" />
               </label>
-              <Toggle label="Use a real system message" checked={settings().useSystemRole} onChange={(v) => update("useSystemRole", v)} hint="Off by default: send the prompt as a pinned user message." />
-              <details class="mt-1 text-xs text-ink-400">
-                <summary class="cursor-pointer">ⓘ About real system messages</summary>
-                <p class="mt-1 leading-snug">DRAMA can produce unusual replies or irrelevant refusals when a real system message is used. Leave this off for its usual chat behavior. The prompt stays pinned in context in either mode.</p>
-              </details>
-              <Show when={settings().useSystemRole}><p class="mt-1 text-xs text-warn">Real system role enabled; DRAMA may behave unusually.</p></Show>
+              <p class="mt-1 text-xs text-ink-500">Both parts are combined under one System prompt: heading.</p>
+              <Toggle label="Add role labels" checked={settings().roleGuard} onChange={(v) => update("roleGuard", v)} hint="Labels user and assistant turns. Enabled by default." />
+              <label class="mt-4 block"><span class={sectionLabel}>Generation prefix</span><input class={input} aria-label="Generation prefix" value={settings().generationPrefix} onInput={(e) => update("generationPrefix", e.currentTarget.value)} /><span class="text-xs text-ink-500">Starts the model's answer in context. Use [ for vocal descriptions, or leave blank. Paused while Thinking is enabled.</span></label>
             </div>
             <label>
               <span class={sectionLabel}>Chat temperature</span>
@@ -232,6 +258,7 @@ export function ChatPanel(props: {
               <option value="final">Final answer</option><option value="quotes">Double-quoted dialogue only</option><option value="tagged">Tagged spans only</option><option value="reasoning">Reasoning only</option><option value="all">Reasoning and final answer</option><option value="none">Nothing automatically</option>
             </select></label>
             <Show when={settings().speechPart === "tagged"}><label><span class={sectionLabel}>Speech tag</span><input class={input} value={settings().speechTag} onInput={(e) => update("speechTag", e.currentTarget.value)} placeholder="say" /><span class="text-xs text-ink-500">Speaks complete &lt;say&gt;…&lt;/say&gt; spans. Request that format in your message.</span></label></Show>
+            <AdvancedChatSpeech settings={settings()} disabled={locked()} previewText={latestSpeech()} onChange={setSettings} />
           </fieldset>
         </div>
       </dialog>
@@ -244,10 +271,10 @@ export function ChatPanel(props: {
           </div>
         </Show>
         <Show when={settings().initialMessage.trim()}>
-          <article class="mr-auto max-w-[94%] flex-none rounded-xl border border-ink-700 bg-ink-850 px-3.5 py-3" aria-label="Pinned system prompt">
-            <span class="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-400">System prompt · {settings().useSystemRole ? "system" : "user"} · pinned</span>
-            <p class="whitespace-pre-wrap break-words leading-relaxed text-ink-100">{settings().initialMessage.trim()}</p>
-          </article>
+          <details class="mr-auto max-w-[94%] flex-none rounded-xl border border-ink-700 bg-ink-850 px-3.5 py-3" aria-label="Pinned system prompt">
+            <summary class="cursor-pointer text-xs text-ink-400">System prompt · pinned</summary>
+            <p class="mt-3 whitespace-pre-wrap break-words leading-relaxed text-ink-100">{formatSystemPrompt([settings().genericInstructions, settings().initialMessage.replace(/^System prompt:\s*/i, "")].filter(Boolean).join("\n\n"))}</p>
+          </details>
         </Show>
         <For each={messages()}>
           {(message) => (
@@ -256,7 +283,8 @@ export function ChatPanel(props: {
                 <span class="text-[11px] font-semibold uppercase tracking-wider text-ink-400">{message.role === "user" ? "You" : "Assistant"}</span>
               </div>
               <ChatMessageView message={message} settings={settings()} disabled={locked()} speechDisabled={!props.online}
-                onSpeak={speakAgain} onEdit={(text) => updateMessage(message, text)} onDelete={() => deleteMessage(message)} />
+                resendDisabled={unavailable()} onResend={() => resendMessage(message)}
+                onSpeak={speakAgain} onEdit={(text, resend) => updateMessage(message, text, resend)} onDelete={() => deleteMessage(message)} />
             </article>
           )}
         </For>
@@ -267,7 +295,7 @@ export function ChatPanel(props: {
         </Show>
       </div>
 
-      <Show when={unavailable()}><p class="mx-3.5 mb-2 text-xs text-ink-400">Start drama serve with --chat to enable replies using the loaded DRAMA model (CUDA).</p></Show>
+      <Show when={unavailable()}><p class="mx-3.5 mb-2 rounded-lg border border-warn/30 bg-warn/10 p-2 text-xs text-warn" role="status">{unavailableReason()}</p></Show>
       <Show when={usage()}><p class="mx-3.5 mb-2 text-[11px] text-ink-500">{usage()}</p></Show>
 
       <Show when={error()}>

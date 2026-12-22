@@ -411,6 +411,12 @@
             "type": "boolean",
             "default": true,
             "description": "Stream each attempt immediately, retaining stalled attempts. False buffers each sentence until it ends or exhausts its retries."
+          },
+          "voice_session": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Reuse the first clean generated utterance as a voice reference across requests with this session key (1–64 bytes). Applies only without voice, voices or speaker tags. Use a fresh key to reset. Sessions are held in a bounded server memory cache and cleared on restart."
           }
         }
       },
@@ -451,17 +457,27 @@
         "required": [
           "messages"
         ],
-        "description": "Use initial_message for pinned prompt text before the conversation. Sent as a user message by default; use_system_role opts into a real system message, which can cause unusual DRAMA replies or refusals. A leading system entry in messages uses the same role setting. Conversation must end with user.",
+        "description": "Use initial_message for pinned assistant instructions. Uses the original ChatML format by default. role_guard=true opts into experimental plain-text role labels. use_system_role opts into a real system message, which can cause unusual DRAMA replies or refusals. A leading system entry in messages uses the same role setting. Conversation must end with user.",
         "properties": {
           "initial_message": {
             "type": "string",
             "default": "",
-            "description": "Pinned system-prompt text before the conversation. Retained across history trimming; sent as user text unless use_system_role is true."
+            "description": "Pinned assistant instructions, retained across history trimming and automatically preceded by System prompt: once. With role_guard, included in the response task; otherwise sent as a user turn. use_system_role opts into a real system message."
           },
           "use_system_role": {
             "type": "boolean",
             "default": false,
             "description": "Send the pinned prompt as a real system message instead of user text. DRAMA may produce unusual replies or irrelevant refusals with this enabled."
+          },
+          "generation_prefix": {
+            "type": "string",
+            "default": "",
+            "description": "Literal assistant answer prefill, e.g. [. Included in generation context and returned content and speech_text, excluded from raw_content and completion token counts. Requires thinking=false."
+          },
+          "role_guard": {
+            "type": "boolean",
+            "default": false,
+            "description": "Opt into experimental plain-text labels such as USER: and ASSISTANT: to separate instructions, history and the latest message. Uses no square brackets or paired tags. Content is escaped to preserve section and turn boundaries. False uses the original ChatML rendering."
           },
           "messages": {
             "type": "array",

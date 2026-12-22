@@ -331,20 +331,67 @@ Build the UI before the binary to include the Chat tab: `(cd ui && pnpm install 
 The studio also keeps voice clips and transcripts in browser storage so references can be restored after a
 server restart. Voice registration, reference editing and advanced speech settings work in both tabs.
 
-Each message has a bottom-right action row: **Edit**, **Speak**, **Speak selected**, **Delete**. Editing saves the
+Each message has a bottom-right action row: **Edit**, **Speak**, **Speak selected**, **Delete**. User messages also
+have **Re-send**; **Save & re-send** sends an edited message immediately. Both use history up to that message
+and replace all later messages with a new reply. **Save** alone keeps later replies. Editing saves the
 new text into future conversation context and resets any stale reasoning and speech preview for that message;
 later replies are kept. Delete removes the selected message and its reasoning from visible history and future
 context. **Undo delete** restores the most recent removal. Deleting an answer allows **Retry reply** to answer
 the remaining question again. History edits are available while generation is idle. The pinned prompt is
 managed in Chat settings.
 
-**System prompt** stays available in Chat settings. By default it is sent as a pinned ordinary user message
-before the conversation. **Use a real system message** opts into the actual system role; the accompanying
-info explains that DRAMA can produce unusual replies or irrelevant refusals in that mode. The prompt appears
-once at the start of every model context in either mode, including when older turns are trimmed or deleted.
-Existing saved prompt text is preserved. In the CLI use `--system "Reply in short sentences."`
-(`--initial-message` is an alias), and add `--use-system-role` to opt into the real role. The API uses
-`initial_message` and `use_system_role`; a leading system entry in `messages` follows the same role setting.
+**Chat settings → Speech processing** is always visible. **Speech prefix** prepends text or delivery tags to each
+spoken chat message. **Speech regex rules** apply JavaScript regex replacements in order to the selected speech
+before the prefix is added; rules support patterns, replacements (including `$1` captures), flags, disabling,
+removal and reordering. Both bare patterns with a separate Flags field and JavaScript `/pattern/flags` literals
+are supported; literals use their own flags. **Test speech rules** shows editable input and the replacement
+result, including the prefix, as you type. **Use latest reply** tests the most recent selected response text.
+These settings are saved in the browser. They affect automatic speech, **Speak** and **Speak selected**.
+The speech preview is collapsed by default; the original reply stays in the
+conversation. Editing the preview creates a manual override; **Reset to rules** restores the current replacements.
+Empty speech stays silent, even with a prefix.
+
+**Inspector → Output → Keep default voice** is enabled by default. The first completed, uncapped utterance
+anchors the default voice for later speech in the same browser tab, using its generated codec codes directly.
+A fixed seed repeats sampling but does not fix speaker identity across different text. **Reset default voice**,
+reloading the tab or restarting the server starts a new reference; the voice cache holds the 64 most recently
+used sessions. Named voices and scripts with speaker tags use their existing voice selection. A reference
+improves consistency, but delivery can still vary with text. Only complete, uncapped utterances from successful
+requests can supply an anchor. For a voice that survives restarts, save a reference clip as a named voice.
+
+The WebUI enables **Add role labels** in Chat settings by default. It
+adds standalone `USER:` and `ASSISTANT:` labels, with separate instructions, history and latest-message sections.
+These labels use no square brackets (which DRAMA uses for vocal delivery) or paired tags. Older UI settings
+are migrated with labels enabled; subsequent changes persist. The API field is `role_guard`
+(default false); use `--role-guard` in the CLI to enable it. Start a new chat or edit/delete existing incorrect
+replies to avoid carrying them forward as examples.
+
+**Saved system prompts** in Chat settings contains Valley girl, Pirate captain and Posh aristocrat presets.
+Each gives character guidance. **Instructions for all voices** separately controls vocal-delivery tags and
+the one-sentence rule, using the shared TTS instructions. Loading a character preserves these shared instructions.
+Valley girl is the default. Untouched copies of the older built-ins are upgraded; custom edits are preserved.
+Select a preset and **Load** it, or edit the prompt and **Save as new**; a dialog asks for its name.
+Your saved prompts support **Update saved** and **Delete saved**; built-in demos remain available. The library
+is saved locally in the browser, independently of conversation history and the selected API server.
+
+Chat settings opens in a dialog. The web studio combines shared and character instructions into one pinned
+user prompt that survives history trimming. The CLI and API use the same `System prompt:` heading, including
+for a leading system entry in `messages`. Set the prompt with `--system "Reply in short sentences."`
+(`--initial-message` is an alias) or the API's `initial_message`. The CLI's `--use-system-role` and the API's
+`use_system_role` can send it as an actual system message.
+
+**Generation prefix** supplies the beginning of the assistant answer before sampling. The WebUI defaults to
+`[` to encourage a vocal description; any text or an empty prefix is supported. The supplied text is included
+in the returned answer and speech. It pauses when Thinking is enabled. CLI/API callers can use
+`--generation-prefix '['` / `generation_prefix` with thinking disabled; their default is empty.
+The older **Speech prefix** only modifies text after generation, immediately before TTS.
+Speech replaces `...` and `…` with a period. Takes are hidden in chat until **Show takes** is clicked.
+**Shorten long silences** is enabled in Inspector → Output. It reduces near-silent gaps of at least 0.8 seconds
+to about 0.3 seconds, preserving shorter pauses. Processing works across streamed chunks, and playback,
+waveforms and saved takes use the shortened audio. Disable it to keep generated timing. Advanced speech
+controls in the inspector are always visible.
+When editing a message, Enter saves, Shift+Enter inserts a line, and Ctrl+Enter saves and generates
+(a new reply for user messages, speech for assistant messages). Connection settings are at the bottom of the inspector.
 The TTS pass still uses the original
 speech instructions in [`src/prompt.rs`](src/prompt.rs): `convert the provided text to speech`, or
 `convert the provided text to speech reference to the following:` when cloning a reference.
@@ -356,8 +403,9 @@ The CLI and Chat settings expose these independent controls:
 | Thinking | `--thinking` / `--thinking=false` | Opens the assistant's thinking block, or supplies an empty closed block. Defaults off. Reasoning counts toward the response limit. |
 | Show reasoning | `--show-reasoning` | Prints it separately in the CLI; the UI uses a collapsed disclosure. |
 | Keep reasoning in context | `--keep-reasoning` | Includes completed reasoning in future text prompts. Defaults off; unfinished thinking is excluded. |
-| System prompt | `--system TEXT` | Pinned before the conversation, sent as a user message by default. |
+| System prompt | `--system TEXT` | Pinned assistant instructions, retained when history is trimmed. |
 | Actual system role | `--use-system-role` | Opts into the real system role. DRAMA can behave unusually with it enabled. |
+| Experimental role labels | `--role-guard` | Opt into plain `USER:` / `ASSISTANT:` labels. Defaults off; the original ChatML format is used by default. |
 | Prior history | `--keep-last-messages N` | Keeps at most N prior conversation messages, excluding the current user and pinned initial message. Omitted keeps all that fit; 0 keeps just the current and initial messages. |
 | Token budget | `--context-tokens N` | Budget for prompt plus maximum response, at most `--max-len`. Defaults to the engine capacity. |
 | Context overflow | `--context-overflow trim\|error` | Removes oldest whole turns or returns an error. Never truncates the current or initial message. |
@@ -431,7 +479,9 @@ curl localhost:8080/v1/speak -o talk.wav -d '{"voices": ["alice", "bob"],
 ```
 
 `POST /v1/speak` takes JSON (`text`, and optionally `voice`, `voices`, `stream`, `temperature`, `top_k`, `top_p`, `seed`,
-`split`, `max_new`) or the text as a plain body, and returns 44.1 kHz mono 16-bit WAV. With `stream` the WAV is sent
+`split`, `max_new`, `voice_session`) or the text as a plain body, and returns 44.1 kHz mono 16-bit WAV. A
+`voice_session` key (1–64 bytes) reuses a generated reference between requests without explicit voices or
+speaker tags; choose a fresh key to reset. With `stream` the WAV is sent
 while it is generated. `GET /v1/voices` lists the voices and `GET /health` returns `ok`. One GPU engine serves
 requests in order. The server is the `serve` feature (ntex), which needs Rust 1.97.
 
@@ -439,6 +489,19 @@ Open `http://127.0.0.1:8080/` for the web UI, a small studio built into the bina
 speaker and `[laughs]`-style tags, a voice library (drop in or record a clip), per-speaker casting, sampling controls,
 audio that plays while it is generated (buffered so it never stalls on a GPU slower than real time) and a list of takes
 with waveforms and WAV download. `/docs` has the API reference (OpenAPI 3.1 at `/openapi.json`).
+
+The **Connection** button opens **Inspector → Server connection**. Set **Drama API base URL** to a server root
+such as `http://127.0.0.1:8080`. The UI connects automatically on startup, applies URL edits after a short pause
+or when you leave the field, and retries failed connections in the background. No Connect action is required.
+The setting is saved in this browser and applies to chat,
+speech streaming, voices, transcription, capability checks and the API documentation link. Blank uses the current
+page's server; an optional trailing `/v1` is normalized automatically. Connection failures and disabled chat are
+shown separately. Chat requires starting the selected server with `--chat`.
+
+To run the UI on another port, use `(cd ui && pnpm dev)` or serve a production build of `ui/dist`, then choose
+the API URL in Connection settings. The API supports credential-free cross-origin GET/POST requests and OPTIONS
+preflights, so a reverse proxy is optional. The Vite development proxy also works with a blank base URL;
+`DRAMA_URL=http://host:8080 pnpm dev` in `ui/` changes that proxy target.
 
 ![The drama web UI](docs/ui.png)
 

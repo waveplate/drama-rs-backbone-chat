@@ -1,6 +1,14 @@
 import { CHAT_COMPLETIONS_PATH, type Info } from "./api";
+import { apiFetch } from "./connection";
+import { DEFAULT_SYSTEM_PROMPT, GENERIC_SYSTEM_PROMPT, formatSystemPrompt, upgradeDefaultPrompt } from "./promptStore";
 
 export type SpeechPart = "final" | "quotes" | "tagged" | "reasoning" | "all" | "none";
+export interface SpeechRegexRule {
+  pattern: string;
+  replacement: string;
+  flags: string;
+  enabled: boolean;
+}
 export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
@@ -12,8 +20,11 @@ export interface ChatMessage {
   thinking_requested?: boolean;
 }
 export interface ChatSettings {
+  genericInstructions: string;
+  generationPrefix: string;
   initialMessage: string;
   useSystemRole: boolean;
+  roleGuard: boolean;
   temperature: number;
   maxTokens: string;
   autoSpeak: boolean;
@@ -27,6 +38,8 @@ export interface ChatSettings {
   seed: string;
   speechPart: SpeechPart;
   speechTag: string;
+  speechPrefix: string;
+  speechRegex: SpeechRegexRule[];
 }
 export interface ChatResult {
   message: ChatMessage;
@@ -34,15 +47,26 @@ export interface ChatResult {
   finishReason: string;
   usage?: { prompt_tokens: number; completion_tokens: number; dropped_messages?: number; context_tokens?: number };
 }
-const STORE = "drama.chat.v2";
+const STORE = "drama.chat.v5";
 export function loadChatSettings(): ChatSettings {
   let saved: Partial<ChatSettings> & { system?: string } = {};
+  let roleGuard = false;
+  let initialMessage = DEFAULT_SYSTEM_PROMPT;
   try {
-    saved = JSON.parse(localStorage.getItem(STORE) ?? localStorage.getItem("drama.chat.v1") ?? "{}") ?? {};
+    const current = localStorage.getItem(STORE);
+    const previous = localStorage.getItem("drama.chat.v4") ?? localStorage.getItem("drama.chat.v3");
+    saved = JSON.parse(current ?? previous ?? localStorage.getItem("drama.chat.v2") ?? localStorage.getItem("drama.chat.v1") ?? "{}") ?? {};
+    // Enable labels when migrating older versions; preserve later preferences.
+    roleGuard = current === null ? true : saved.roleGuard !== false;
+    const existing = typeof saved.initialMessage === "string" ? saved.initialMessage : saved.system;
+    if (typeof existing === "string" && (current !== null || localStorage.getItem("drama.chat.v4") !== null || existing.trim())) initialMessage = upgradeDefaultPrompt(existing);
   } catch {}
   return {
-    initialMessage: typeof saved.initialMessage === "string" ? saved.initialMessage : typeof saved.system === "string" ? saved.system : "",
-    useSystemRole: saved.useSystemRole === true,
+    genericInstructions: saved.genericInstructions ?? GENERIC_SYSTEM_PROMPT,
+    generationPrefix: saved.generationPrefix ?? "[",
+    initialMessage,
+    useSystemRole: false,
+    roleGuard,
     temperature: saved.temperature ?? 0.7,
     maxTokens: saved.maxTokens ?? "512",
     autoSpeak: saved.autoSpeak !== false,
@@ -56,10 +80,56 @@ export function loadChatSettings(): ChatSettings {
     seed: saved.seed ?? "0",
     speechPart: saved.speechPart ?? "final",
     speechTag: saved.speechTag ?? "say",
+    speechPrefix: typeof saved.speechPrefix === "string" ? saved.speechPrefix : "",
+    speechRegex: Array.isArray(saved.speechRegex) ? saved.speechRegex.filter((r) => r &&
+      typeof r.pattern === "string" && typeof r.replacement === "string" &&
+      typeof r.flags === "string" && typeof r.enabled === "boolean") : [],
   };
 }
 export function saveChatSettings(settings: ChatSettings) {
   try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch {}
+}
+
+export function editedMessage(message: ChatMessage, content: string): ChatMessage {
+  return { ...message, content, reasoning_content: "", reasoning_complete: true,
+    reasoning_unseparated: false, raw_content: undefined, finish_reason: undefined };
+}
+
+/** Re-answer a user turn without sending its old answer or any later turns. */
+export function historyForResend(history: ChatMessage[], message: ChatMessage, content = message.content): ChatMessage[] {
+  const index = history.indexOf(message);
+  if (index < 0 || message.role !== "user" || !content.trim()) throw new Error("Choose a non-empty user message to re-send.");
+  return [...history.slice(0, index), content === message.content ? message : editedMessage(message, content)];
+}
+
+function compileSpeechRegex(rule: SpeechRegexRule): RegExp {
+  const literal = rule.pattern.match(/^\/([\s\S]*)\/([a-z]*)$/i);
+  return literal ? new RegExp(literal[1], literal[2]) : new RegExp(rule.pattern, rule.flags);
+}
+
+export function speechRegexError(rule: SpeechRegexRule): string {
+  if (!rule.enabled || !rule.pattern) return "";
+  try { compileSpeechRegex(rule); return ""; }
+  catch (e: any) { return e.message ?? String(e); }
+}
+
+export function validateSpeechSettings(settings: ChatSettings) {
+  settings.speechRegex.forEach((rule, index) => {
+    const error = speechRegexError(rule);
+    if (error) throw new Error(`Speech regex ${index + 1}: ${error}`);
+  });
+}
+
+/** Transform only speech; the displayed response and model context stay intact. */
+export function prepareSpeech(text: string, settings: ChatSettings): string {
+  if (!text.trim()) return "";
+  validateSpeechSettings(settings);
+  for (const rule of settings.speechRegex) {
+    if (rule.enabled && rule.pattern) text = text.replace(compileSpeechRegex(rule), rule.replacement);
+  }
+  text = text.trim();
+  if (!text) return "";
+  return [settings.speechPrefix.trim(), text].filter(Boolean).join("\n").replace(/\.{3,}|…/g, ".");
 }
 function integer(value: string, label: string, minimum: number): number | undefined {
   if (!value.trim()) return undefined;
@@ -123,7 +193,7 @@ export async function completeChat(settings: ChatSettings, history: ChatMessage[
     }
     return message;
   });
-  const initialMessage = settings.initialMessage.trim();
+  const initialMessage = formatSystemPrompt([settings.genericInstructions, settings.initialMessage.replace(/^System prompt:\s*/i, "")].filter(Boolean).join("\n\n"));
   // Servers discovered through OpenAPI may only accept prompts in messages.
   const usePromptMessage = localChat?.enabled === "unknown";
   if (usePromptMessage && initialMessage) {
@@ -132,10 +202,12 @@ export async function completeChat(settings: ChatSettings, history: ChatMessage[
   const body = { messages, temperature: settings.temperature, max_tokens: maxTokens,
       initial_message: usePromptMessage ? undefined : initialMessage,
       use_system_role: usePromptMessage ? undefined : settings.useSystemRole,
+      role_guard: settings.roleGuard,
+      generation_prefix: settings.thinking ? "" : settings.generationPrefix,
       thinking: settings.thinking, keep_reasoning: settings.keepReasoning,
       keep_last_messages: keep, context_tokens: context, overflow: settings.overflow,
       top_k: settings.topK, top_p: settings.topP, seed, speech_part: settings.speechPart, speech_tag: settings.speechTag };
-  const response = await fetch(CHAT_COMPLETIONS_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+  const response = await apiFetch(CHAT_COMPLETIONS_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
   if (!response.ok) throw new Error((await response.text()).trim() || `Chat returned HTTP ${response.status}.`);
   const data = await response.json();
   const result = data?.choices?.[0];
