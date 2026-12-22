@@ -72,12 +72,20 @@ test("capability discovery respects an explicitly disabled chat backend", async 
 test("generic instructions contain delivery rules independently of character defaults; blank and custom prompts migrate safely", () => {
   assert.deepEqual(prompts.DEFAULT_PROMPTS.map((p) => p.id), ["valley-girl", "pirate", "aristocrat"]);
   for (const preset of prompts.DEFAULT_PROMPTS) {
+    const character = preset.name.toLowerCase();
     assert.match(preset.text, /responding directly to the user/);
-    assert.doesNotMatch(preset.text, /System prompt:|square brackets|ONE short sentence/);
-    assert.doesNotMatch(preset.text, /["“”]|\[[^\]]+\]|\barr\b|\bmatey\b|\bdarling\b/);
-    assert.ok(preset.text.split(/\s+/).length < 75);
+    assert.ok(preset.text.includes(`include "${character}" at the beginning`));
+    assert.ok(preset.text.split("\n").at(-1).startsWith(`[${character}, `));
   }
-  assert.match(chat.loadChatSettings().genericInstructions, /Only send ONE sentence/);
+  assert.equal(prompts.DEFAULT_PROMPTS.find((p) => p.id === "pirate").text.split("\n").at(-1),
+    "[pirate captain, gregarious male, friendly] Ahoy matey! It's nice t' natter t' ye!");
+  assert.equal(chat.loadChatSettings().genericInstructions, `Your responses will be spoken aloud using TTS. Every message you send MUST respond in this format:
+
+[description of vocal delivery] Your message here.
+
+For example,
+
+[attentive, confident] OK, I understand how I should respond now.`);
   assert.equal(chat.loadChatSettings().initialMessage, prompts.DEFAULT_SYSTEM_PROMPT);
   stored.set("drama.chat.v3", JSON.stringify({ initialMessage: "", roleGuard: true }));
   assert.equal(chat.loadChatSettings().initialMessage, prompts.DEFAULT_SYSTEM_PROMPT);

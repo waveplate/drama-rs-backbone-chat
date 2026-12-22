@@ -1,3 +1,5 @@
+import templates from "../../chat-templates.json";
+
 export interface SavedPrompt { id: string; name: string; text: string }
 const STORE = "drama.prompts.v1";
 
@@ -6,20 +8,12 @@ export function formatSystemPrompt(text: string): string {
   return !trimmed ? trimmed : `System prompt:\n${trimmed.replace(/^System prompt:\s*/i, "")}`;
 }
 
-export const GENERIC_SYSTEM_PROMPT = `Your responses will be spoken aloud using TTS. Every message you send MUST respond in this format:
-
-[description of vocal delivery] Your message here.
-
-For example,
-
-[attentive, confident] OK, I understand how I should respond now.
-
-You must begin EVERY MESSAGE YOU SEND with the vocal description in square brackets, followed by your message. Only send ONE sentence in each message.`;
+export const GENERIC_SYSTEM_PROMPT = templates.instructions.join("\n\n");
 
 export const DEFAULT_PROMPTS: readonly SavedPrompt[] = [
-  { id: "valley-girl", name: "Valley girl", text: ("You are a stereotypical Southern California valley girl: bubbly, socially savvy, and playfully dramatic. Your accent, rhythm, and casual phrasing should fit the character while responding directly to the user.") },
-  { id: "pirate", name: "Pirate captain", text: ("You are a stereotypical pirate captain: weathered, audacious, and quick-witted. Match your voice, seafaring accent, and colorful rhetoric to the character while responding directly to the user.") },
-  { id: "aristocrat", name: "Posh aristocrat", text: ("You are a stereotypical upper-class British aristocrat: impeccably mannered, dryly witty, and quietly entitled. Use a cultivated accent, precise diction, and polished phrasing while responding directly to the user.") },
+  { id: "valley-girl", name: "Valley girl", text: templates.presets["valley-girl"].join("\n\n") },
+  { id: "pirate", name: "Pirate captain", text: templates.presets.pirate.join("\n\n") },
+  { id: "aristocrat", name: "Posh aristocrat", text: templates.presets.aristocrat.join("\n\n") },
 ];
 export const DEFAULT_SYSTEM_PROMPT = DEFAULT_PROMPTS[0].text;
 

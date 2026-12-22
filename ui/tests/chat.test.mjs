@@ -130,8 +130,7 @@ test("chat API uses clean history and server speech selection without sending sp
   assert.equal(body.speechRegex, undefined);
   assert.equal(body.role_guard, true);
   assert.equal(body.generation_prefix, "[");
-  assert.match(body.initial_message, /^System prompt:\n/);
-  assert.match(body.initial_message, /Only send ONE sentence/);
+  assert.equal(body.initial_message, `System prompt:\n${settings.genericInstructions}\n\n${settings.initialMessage}`);
   assert.equal(result.message.content, "Visible answer");
   assert.equal(chat.prepareSpeech(result.speechText, settings), "[whispers]\nHello there");
   await chat.completeChat({ ...settings, roleGuard: true }, [{ role: "user", content: "Question" }], new AbortController().signal);

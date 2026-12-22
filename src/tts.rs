@@ -90,7 +90,8 @@ impl Player {
     /// Close the stream and wait until everything has been played.
     pub fn finish(mut self) -> Result<()> {
         drop(self.child.stdin.take());
-        self.child.wait()?;
+        let status = self.child.wait().context("waiting for the audio player")?;
+        anyhow::ensure!(status.success(), "audio player exited with {status}");
         Ok(())
     }
 }

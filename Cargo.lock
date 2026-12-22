@@ -625,6 +625,7 @@ dependencies = [
  "memmap2",
  "mlx-rs",
  "ntex",
+ "regex",
  "safetensors 0.4.5",
  "serde",
  "serde_json",

@@ -8,6 +8,24 @@ Fish Audio [Drama 3](https://huggingface.co/fishaudio/drama-3) text-to-speech on
 - **Codebook tower**: 13 transformer layers that predict codebooks 1–9 of every frame.
 - **Codec**: the Fish modded-DAC encoder (voice cloning) and decoder, streaming and exact.
 
+## About this fork
+
+This fork adds text chat and optional spoken replies using the same Drama 3 model as speech synthesis.
+It also adds `--experts q4-ram` to keep 4-bit expert weights in system RAM on smaller CUDA GPUs.
+The usual speech commands work as in [upstream drama-rs](https://github.com/apiplant/drama-rs).
+
+Chat requires CUDA and the original Drama 3 checkpoint for its text output head. Download the weights
+under [Setup](#setup), then build and start the web studio from this checkout.
+
+```sh
+(cd ui && pnpm install && pnpm build)
+cargo build --release
+./target/release/drama serve --chat
+```
+
+Select **Chat** in [the web studio](http://127.0.0.1:8080/). For spoken replies in the terminal, run
+`./target/release/drama chat --play`. See [Conversations and spoken replies](#conversations-and-spoken-replies-cuda).
+
 ## Apple Silicon (MLX)
 
 On an M-series Mac with macOS 15+, Rust 1.97+, CMake, Xcode command-line tools and the Metal toolchain:
@@ -281,6 +299,23 @@ synthesizes the selected reply text; `--play` also plays it. These are two seque
 loaded backbone. Conversation history contains text and optional reasoning; audio frames do not enter the
 text conversation. No separate Qwen model or weight modification is needed.
 
+The terminal starts with the studio's Valley girl preset, shared voice instructions, role labels, and `[` generation prefix.
+Edit the paragraphs in [`chat-templates.json`](chat-templates.json) to change the templates. The terminal reads the file
+from the current directory on startup and uses built-in defaults if it is absent. `--templates PATH` selects another file.
+Rebuild the web studio to apply edits to its defaults.
+
+```sh
+./target/release/drama chat --play --preset pirate
+```
+
+Use `--preset valley-girl|pirate|aristocrat|none` or `/preset NAME` during a conversation. `--instructions TEXT`
+overrides the shared instructions, and `--system TEXT` replaces the full pinned prompt. When speaking, the terminal
+shortens long silences and keeps the default voice across replies. `/reset-voice` starts a fresh voice.
+`--speech-prefix '[whispers]'` adds a delivery tag and `--speech-regex PATTERN REPLACEMENT` applies a replacement
+to spoken text. Repeat `--speech-regex` for more rules. Bare Rust regex patterns replace all matches and `/pattern/flags`
+also accepts `g`, `i`, `m`, `s`, and `u`. Playback uses adaptive buffering by default. See `drama chat --help` for
+buffer, chunk size, stalled attempt, and silence controls.
+
 The converted checkpoint contains the full input embedding but only the speech output head. Chat also uses
 the full-vocabulary `lm_head.weight` (BF16) from the **same original DRAMA checkpoint**. Normal model resolution
 finds it next to the converted directory, in `models/drama-3`, or in the drama-rs cache. You can point `--model`
@@ -362,13 +397,13 @@ requests can supply an anchor. For a voice that survives restarts, save a refere
 The WebUI enables **Add role labels** in Chat settings by default. It
 adds standalone `USER:` and `ASSISTANT:` labels, with separate instructions, history and latest-message sections.
 These labels use no square brackets (which DRAMA uses for vocal delivery) or paired tags. Older UI settings
-are migrated with labels enabled; subsequent changes persist. The API field is `role_guard`
-(default false); use `--role-guard` in the CLI to enable it. Start a new chat or edit/delete existing incorrect
+are migrated with labels enabled, and subsequent changes persist. The API enables them with `role_guard: true`.
+Use `--role-guard=false` to turn them off in the terminal. Start a new chat or edit/delete existing incorrect
 replies to avoid carrying them forward as examples.
 
 **Saved system prompts** in Chat settings contains Valley girl, Pirate captain and Posh aristocrat presets.
-Each gives character guidance. **Instructions for all voices** separately controls vocal-delivery tags and
-the one-sentence rule, using the shared TTS instructions. Loading a character preserves these shared instructions.
+Each preset asks the model to start its vocal delivery description with the character name.
+**Instructions for all voices** sets the shared format for spoken replies, independently of the character.
 Valley girl is the default. Untouched copies of the older built-ins are upgraded; custom edits are preserved.
 Select a preset and **Load** it, or edit the prompt and **Save as new**; a dialog asks for its name.
 Your saved prompts support **Update saved** and **Delete saved**; built-in demos remain available. The library
@@ -380,10 +415,10 @@ for a leading system entry in `messages`. Set the prompt with `--system "Reply i
 (`--initial-message` is an alias) or the API's `initial_message`. The CLI's `--use-system-role` and the API's
 `use_system_role` can send it as an actual system message.
 
-**Generation prefix** supplies the beginning of the assistant answer before sampling. The WebUI defaults to
-`[` to encourage a vocal description; any text or an empty prefix is supported. The supplied text is included
-in the returned answer and speech. It pauses when Thinking is enabled. CLI/API callers can use
-`--generation-prefix '['` / `generation_prefix` with thinking disabled; their default is empty.
+**Generation prefix** supplies the beginning of the assistant answer before sampling. The studio and terminal
+default to `[` to encourage a vocal description and pause the prefix while thinking is enabled. The prefix is
+included in the returned answer and speech. Use `--generation-prefix ''` to clear it in the terminal. The API's
+`generation_prefix` defaults to empty.
 The older **Speech prefix** only modifies text after generation, immediately before TTS.
 Speech replaces `...` and `…` with a period. Takes are hidden in chat until **Show takes** is clicked.
 **Shorten long silences** is enabled in Inspector → Output. It reduces near-silent gaps of at least 0.8 seconds
@@ -405,7 +440,7 @@ The CLI and Chat settings expose these independent controls:
 | Keep reasoning in context | `--keep-reasoning` | Includes completed reasoning in future text prompts. Defaults off; unfinished thinking is excluded. |
 | System prompt | `--system TEXT` | Pinned assistant instructions, retained when history is trimmed. |
 | Actual system role | `--use-system-role` | Opts into the real system role. DRAMA can behave unusually with it enabled. |
-| Experimental role labels | `--role-guard` | Opt into plain `USER:` / `ASSISTANT:` labels. Defaults off; the original ChatML format is used by default. |
+| Experimental role labels | `--role-guard=false` | Switch from plain `USER:` / `ASSISTANT:` labels to ChatML. |
 | Prior history | `--keep-last-messages N` | Keeps at most N prior conversation messages, excluding the current user and pinned initial message. Omitted keeps all that fit; 0 keeps just the current and initial messages. |
 | Token budget | `--context-tokens N` | Budget for prompt plus maximum response, at most `--max-len`. Defaults to the engine capacity. |
 | Context overflow | `--context-overflow trim\|error` | Removes oldest whole turns or returns an error. Never truncates the current or initial message. |

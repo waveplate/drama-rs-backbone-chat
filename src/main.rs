@@ -11,6 +11,8 @@ use drama::{codec, gpu, tts};
 
 #[cfg(not(feature = "mlx"))]
 mod chat_cli;
+#[cfg(not(feature = "mlx"))]
+mod chat_cli_audio;
 
 #[derive(Parser)]
 #[command(name = "drama", version, about = "Fish Audio Drama 3 text-to-speech")]
