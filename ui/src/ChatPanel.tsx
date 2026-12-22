@@ -17,7 +17,6 @@ export function ChatPanel(props: {
   onBusyChange: (busy: boolean) => void;
 }) {
   const [settings, setSettings] = createSignal(loadChatSettings());
-  const [settingsOpen, setSettingsOpen] = createSignal(true);
   const [messages, setMessages] = createSignal<ChatMessage[]>([]);
   const [draft, setDraft] = createSignal("");
   const [phase, setPhase] = createSignal<"" | "thinking" | "speaking">("");
@@ -28,6 +27,7 @@ export function ChatPanel(props: {
   let controller: AbortController | null = null;
   let history!: HTMLDivElement;
   let composer!: HTMLTextAreaElement;
+  let settingsDialog!: HTMLDialogElement;
   let previousLast: ChatMessage | undefined;
 
   const locked = () => !!phase() || props.speechBusy;
@@ -109,7 +109,6 @@ export function ChatPanel(props: {
     setError("");
     setRetry(false);
     setPhase("thinking");
-    setSettingsOpen(false);
     if (!again) {
       setMessages(conversation);
       setDraft("");
@@ -154,8 +153,7 @@ export function ChatPanel(props: {
         return;
       }
       if (!props.active || e.defaultPrevented) return;
-      // Voice dialogs own their keyboard shortcuts while open.
-      if (document.querySelector('[role="dialog"]')) return;
+      if (settingsDialog.open || document.querySelector('[role="dialog"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         send();
@@ -175,7 +173,7 @@ export function ChatPanel(props: {
         <span class="truncate text-xs text-ink-400">{props.voice || "Default voice"}</span>
         <div class="flex-1" />
         <Show when={deleted()}><button class={`${btnGhost} ${btnSm}`} disabled={locked()} onClick={undoDelete}>Undo delete</button></Show>
-        <button class={`${btnGhost} ${btnSm}`} aria-expanded={settingsOpen() ? "true" : "false"} onClick={() => setSettingsOpen((s) => !s)}>Chat settings</button>
+        <button class={`${btnGhost} ${btnSm}`} aria-haspopup="dialog" onClick={() => settingsDialog.showModal()}>Chat settings</button>
         <button class={`${btnGhost} ${btnSm}`} disabled={locked() || !messages().length} onClick={() => {
           props.onStop();
           setMessages([]);
@@ -187,8 +185,16 @@ export function ChatPanel(props: {
         }}>New chat</button>
       </div>
 
-      <Show when={settingsOpen()}>
-        <div class="max-h-[360px] flex-none overflow-y-auto border-b border-ink-750 bg-ink-850/50 p-3.5">
+      <dialog ref={settingsDialog} aria-labelledby="chat-settings-title"
+        class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-4xl overflow-y-auto rounded-xl border border-ink-700 bg-ink-850 p-0 text-ink-100 shadow-xl backdrop:bg-black/60"
+        onClick={(e) => { if (e.target === e.currentTarget) settingsDialog.close(); }}
+        onKeyDown={(e) => { if (e.key === "Escape") e.stopPropagation(); }}>
+        <div class={`${panelHead} sticky top-0 z-10 bg-ink-850`}>
+          <h2 id="chat-settings-title" class={panelTitle}>Chat settings</h2>
+          <div class="flex-1" />
+          <button autofocus class={`${btnGhost} ${btnSm}`} onClick={() => settingsDialog.close()}>Done</button>
+        </div>
+        <div class="p-5 sm:p-7">
           <fieldset class="grid gap-3 sm:grid-cols-2" disabled={locked()}>
             <div class="sm:col-span-2">
               <label class="block">
@@ -228,7 +234,7 @@ export function ChatPanel(props: {
             <Show when={settings().speechPart === "tagged"}><label><span class={sectionLabel}>Speech tag</span><input class={input} value={settings().speechTag} onInput={(e) => update("speechTag", e.currentTarget.value)} placeholder="say" /><span class="text-xs text-ink-500">Speaks complete &lt;say&gt;…&lt;/say&gt; spans. Request that format in your message.</span></label></Show>
           </fieldset>
         </div>
-      </Show>
+      </dialog>
 
       <div ref={history} class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
         <Show when={!messages().length && !settings().initialMessage.trim()}>
