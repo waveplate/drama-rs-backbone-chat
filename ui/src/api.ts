@@ -1,6 +1,7 @@
 /* The HTTP API of `drama serve`; /openapi.json describes the same endpoints. */
 
 export const SAMPLE_RATE = 44100;
+export const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
 
 export interface SpeakRequest {
   text: string;
@@ -24,14 +25,24 @@ async function check(r: Response): Promise<Response> {
 }
 
 export interface Info {
-  chat?: { enabled: boolean; context_tokens: number };
+  chat?: { enabled: boolean | "unknown"; context_tokens?: number };
   version: string;
   sample_rate: number;
   transcription: { enabled: boolean; binary: string | null; install_url: string };
 }
 
 export async function info(): Promise<Info> {
-  return (await check(await fetch("/v1/info"))).json();
+  const info: Info = await (await check(await fetch("/v1/info"))).json();
+  if (info.chat) return info;
+
+  // Some servers advertise chat in OpenAPI without reporting whether the model is loaded for chat.
+  try {
+    const spec = await (await check(await fetch("/openapi.json"))).json();
+    if (spec?.paths?.[CHAT_COMPLETIONS_PATH]?.post) return { ...info, chat: { enabled: "unknown" } };
+  } catch {
+    // Speech capabilities are still available from /v1/info.
+  }
+  return info;
 }
 
 export async function listVoices(): Promise<string[]> {

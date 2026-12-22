@@ -1,3 +1,5 @@
+import { CHAT_COMPLETIONS_PATH, type Info } from "./api";
+
 export type SpeechPart = "final" | "quotes" | "tagged" | "reasoning" | "all" | "none";
 export interface ChatMessage {
   role: "user" | "assistant";
@@ -106,7 +108,7 @@ export function speechText(message: ChatMessage, settings: ChatSettings): string
   }
   return text.trim();
 }
-export async function completeChat(settings: ChatSettings, history: ChatMessage[], signal: AbortSignal): Promise<ChatResult> {
+export async function completeChat(settings: ChatSettings, history: ChatMessage[], signal: AbortSignal, localChat?: Info["chat"]): Promise<ChatResult> {
   const maxTokens = integer(settings.maxTokens, "Max response tokens", 1);
   const keep = integer(settings.keepLastMessages, "Prior messages", 0);
   const context = integer(settings.contextTokens, "Context budget", 3);
@@ -121,12 +123,19 @@ export async function completeChat(settings: ChatSettings, history: ChatMessage[
     }
     return message;
   });
+  const initialMessage = settings.initialMessage.trim();
+  // Servers discovered through OpenAPI may only accept prompts in messages.
+  const usePromptMessage = localChat?.enabled === "unknown";
+  if (usePromptMessage && initialMessage) {
+    messages.unshift({ role: settings.useSystemRole ? "system" : "user", content: initialMessage });
+  }
   const body = { messages, temperature: settings.temperature, max_tokens: maxTokens,
-      initial_message: settings.initialMessage.trim(), use_system_role: settings.useSystemRole,
+      initial_message: usePromptMessage ? undefined : initialMessage,
+      use_system_role: usePromptMessage ? undefined : settings.useSystemRole,
       thinking: settings.thinking, keep_reasoning: settings.keepReasoning,
       keep_last_messages: keep, context_tokens: context, overflow: settings.overflow,
       top_k: settings.topK, top_p: settings.topP, seed, speech_part: settings.speechPart, speech_tag: settings.speechTag };
-  const response = await fetch("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
+  const response = await fetch(CHAT_COMPLETIONS_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
   if (!response.ok) throw new Error((await response.text()).trim() || `Chat returned HTTP ${response.status}.`);
   const data = await response.json();
   const result = data?.choices?.[0];

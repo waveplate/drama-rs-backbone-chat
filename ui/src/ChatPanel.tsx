@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal, onSettled } from "solid-js";
+import type { Info } from "./api";
 import { completeChat, loadChatSettings, saveChatSettings, type ChatMessage, type ChatSettings, type SpeechPart } from "./chat";
 import { ChatMessageView } from "./ChatMessageView";
 import { btnGhost, btnLg, btnPrimary, btnSm, btnStop, dot, errorBox, input, kbd, panel, panelHead, panelTitle, sectionLabel, textarea } from "./styles";
@@ -8,7 +9,7 @@ export function ChatPanel(props: {
   active: boolean;
   speechBusy: boolean;
   online: boolean;
-  localChat?: { enabled: boolean; context_tokens: number };
+  localChat?: Info["chat"];
   voice: string;
   onSpeak: (text: string) => Promise<void>;
   onStop: () => void;
@@ -30,7 +31,7 @@ export function ChatPanel(props: {
   let previousLast: ChatMessage | undefined;
 
   const locked = () => !!phase() || props.speechBusy;
-  const unavailable = () => !props.online || !props.localChat?.enabled;
+  const unavailable = () => !props.online || !props.localChat || props.localChat.enabled === false;
   const update = <K extends keyof ChatSettings>(key: K, value: ChatSettings[K]) => setSettings((s) => ({ ...s, [key]: value }));
 
   createEffect(() => settings(), saveChatSettings);
@@ -115,7 +116,7 @@ export function ChatPanel(props: {
     }
     let received = false;
     try {
-      const reply = await completeChat(config, conversation, abort.signal);
+      const reply = await completeChat(config, conversation, abort.signal, props.localChat);
       if (abort.signal.aborted) return;
       received = true;
       setMessages([...conversation, reply.message]);
