@@ -1,14 +1,16 @@
-# drama-rs
+# Chat and speech from the same Drama 3 backbone
 
-This fork builds on drama-rs v0.3.1, the Rust text-to-speech and voice cloning engine for Fish Audio Drama 3.
-Speech runs without PyTorch on a single CUDA GPU or on Apple Silicon via MLX.
+This drama-rs fork uses the existing Fish Audio Drama 3 text-to-speech backbone to generate conversational
+replies. The same loaded model can read them aloud, so you can chat without running a separate LLM.
+
+The fork builds on drama-rs v0.3.1. Speech runs without PyTorch on a single CUDA GPU or on Apple Silicon via MLX.
 [Upstream v0.3.1](https://github.com/apiplant/drama-rs/tree/v0.3.1), [Drama 3 model](https://huggingface.co/fishaudio/drama-3)
 
 ## About this fork
 
-- **Text chat and spoken replies.** `drama chat` runs in the terminal. `drama serve --chat` adds a **Chat** tab
-  to the script studio and enables `POST /v1/chat/completions`. The loaded Drama 3 model generates a text reply
-  and can read it aloud in a second pass. [Chat commands and API examples](#conversations-and-spoken-replies-cuda)
+- **Chat in the terminal, studio, and API.** `drama chat` runs in the terminal. `drama serve --chat` adds a
+  **Chat** tab to the script studio and enables `POST /v1/chat/completions`.
+  [Chat commands and API examples](#conversations-and-spoken-replies-cuda)
 - **Voice and playback controls.** The terminal and studio share character presets and can reuse the same
   default voice across replies. In the studio, you can edit and retry messages, choose what gets read aloud,
   and save voice clips and transcripts in the browser so you can restore them after restarting the server.
