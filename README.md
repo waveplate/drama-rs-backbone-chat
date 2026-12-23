@@ -1,21 +1,27 @@
 # drama-rs
 
-Fish Audio [Drama 3](https://huggingface.co/fishaudio/drama-3) text-to-speech on a single
-24 GB GPU (RTX 4090), from 6 GB with the int4 experts in RAM, or Apple Silicon using Rust + MLX and unified memory. No PyTorch at runtime.
-
-- **Backbone**: Qwen3.5-MoE (35B total / 3B active, 40 layers, gated-DeltaNet linear attention
-  + full attention every 4th layer). Routed experts are 4-bit, everything else 8-bit.
-- **Codebook tower**: 13 transformer layers that predict codebooks 1–9 of every frame.
-- **Codec**: the Fish modded-DAC encoder (voice cloning) and decoder, streaming and exact.
+This fork builds on drama-rs v0.3.1, the Rust text-to-speech and voice cloning engine for Fish Audio Drama 3.
+Speech runs without PyTorch on a single CUDA GPU or on Apple Silicon via MLX.
+[Upstream v0.3.1](https://github.com/apiplant/drama-rs/tree/v0.3.1), [Drama 3 model](https://huggingface.co/fishaudio/drama-3)
 
 ## About this fork
 
-This fork adds text chat and optional spoken replies using the same Drama 3 model as speech synthesis.
-It also adds `--experts q4-ram` to keep 4-bit expert weights in system RAM on smaller CUDA GPUs.
-The usual speech commands work as in [upstream drama-rs](https://github.com/apiplant/drama-rs).
+- **Text chat and spoken replies.** `drama chat` runs in the terminal. `drama serve --chat` adds a **Chat** tab
+  to the script studio and enables `POST /v1/chat/completions`. The loaded Drama 3 model generates a text reply
+  and can read it aloud in a second pass. [Chat commands and API examples](#conversations-and-spoken-replies-cuda)
+- **Voice and playback controls.** The terminal and studio share character presets and can reuse the same
+  default voice across replies. In the studio, you can edit and retry messages, choose what gets read aloud,
+  and save voice clips and transcripts in the browser so you can restore them after restarting the server.
+- **Int4 offload for smaller CUDA GPUs.** `--experts q4-ram` stores the routed experts in system RAM and
+  caches the ones in use in VRAM. Use `--vram-gb` to set the Q4 VRAM budget and `--vram-layers N` to keep the
+  first N layers' experts on the GPU. With 32 GB of system RAM, speech can run on a 6 GB card with about
+  5 GiB of free VRAM. [Memory requirements and speech benchmarks](#smaller-gpus-int4-experts-in-ram-q4-ram)
 
-Chat requires CUDA and the original Drama 3 checkpoint for its text output head. Download the weights
-under [Setup](#setup), then build and start the web studio from this checkout.
+### Try chat
+
+Chat requires the CUDA build and the original Drama 3 checkpoint, even when using 4-bit experts. The full
+text output head from that checkpoint adds about 1 GiB of VRAM. Download the weights under [Setup](#setup),
+then build the studio and binary from this checkout.
 
 ```sh
 (cd ui && pnpm install && pnpm build)
@@ -23,8 +29,15 @@ cargo build --release
 ./target/release/drama serve --chat
 ```
 
-Select **Chat** in [the web studio](http://127.0.0.1:8080/). For spoken replies in the terminal, run
-`./target/release/drama chat --play`. See [Conversations and spoken replies](#conversations-and-spoken-replies-cuda).
+Open [the web studio](http://127.0.0.1:8080/) and select **Chat**. For terminal chat, build with
+`cargo build --release` and run `./target/release/drama chat`. Add `--play` to hear replies.
+
+## Model architecture
+
+- **Backbone.** Qwen3.5-MoE (35B total / 3B active, 40 layers, gated-DeltaNet linear attention
+  and full attention every 4th layer). The converted checkpoint uses 4-bit routed experts and 8-bit dense projections.
+- **Codebook tower.** 13 transformer layers that predict codebooks 1–9 of every frame.
+- **Codec.** The Fish modded-DAC encoder for voice cloning and the streaming decoder.
 
 ## Apple Silicon (MLX)
 
@@ -187,8 +200,11 @@ With 16 GB of RAM the experts do not fit at all.
 
 ## Install
 
-Release packaging supports Linux x86_64 (CUDA 12 runtime, Ampere or newer) and Apple Silicon (macOS 15+) on the
-[releases page](https://github.com/apiplant/drama-rs/releases), and packaged:
+The packages below install upstream drama-rs. [Build from this checkout](#setup) for the fork's chat and
+Q4 offload features.
+
+Upstream provides builds for Linux x86_64 (CUDA 12 runtime, Ampere or newer) and Apple Silicon (macOS 15+).
+See the [upstream releases page](https://github.com/apiplant/drama-rs/releases).
 
 ```bash
 brew install apiplant/tap/drama-rs     # Homebrew on Linux or Apple Silicon
@@ -202,12 +218,12 @@ As a library: `cargo add drama-rs --no-default-features` (drops clap, ureq and n
 
 ## Model directories
 
-Two directories make a model, and drama uses both when it can:
+The fork uses the same Drama 3 checkpoints as upstream.
 
 | directory | what | size | needed for |
 |---|---|---|---|
-| `drama-3-q4` | converted build: dense int8 weights, int4 experts, codec, tokenizer | 21 GB | always (dense weights, codec, tokenizer) |
-| `drama-3` | the original [fishaudio/drama-3](https://huggingface.co/fishaudio/drama-3) checkpoint (block-FP8) | 39 GB | FP8 experts (optional, higher quality) |
+| `drama-3-q4` | converted build: dense int8 weights, int4 experts, codec, tokenizer | 21 GB | Q4 modes and a source of dense weights for FP8 |
+| `drama-3` | the original [fishaudio/drama-3](https://huggingface.co/fishaudio/drama-3) checkpoint (block-FP8) | 39 GB | the full text output head for chat and the original FP8 experts |
 
 Each is looked up in `models/<name>` in the working directory, its parent or next to the binary, then in
 `~/.cache/drama-rs/<name>` (`$XDG_CACHE_HOME/drama-rs`), where they can be symlinks:
@@ -217,8 +233,9 @@ ln -s /path/to/drama-3-q4 ~/.cache/drama-rs/drama-3-q4
 ln -s /path/to/drama-3    ~/.cache/drama-rs/drama-3
 ```
 
-- `--model` (or `$DRAMA_MODEL`) names either directory. Given the original, the int4 build is still found
-  (or downloaded) for the dense weights; `--fp8-model` (or `$DRAMA_FP8_MODEL`) names the original explicitly.
+- `--model` (or `$DRAMA_MODEL`) names either directory. In FP8 mode, drama can generate the dense weights,
+  codec and tokenizer from the original if the converted build is absent. Use `--original`, `--fp8-model`,
+  or `$DRAMA_FP8_MODEL` to specify the original checkpoint explicitly.
 - A missing `drama-3-q4` is downloaded from [apiplant/drama-q4](https://huggingface.co/apiplant/drama-q4)
   (about 21 GB) into `~/.cache/drama-rs/drama-3-q4`. The old `drama-q4` name is still found. The original is never
   downloaded for you: `hf download fishaudio/drama-3 --local-dir models/drama-3`.
@@ -227,10 +244,13 @@ ln -s /path/to/drama-3    ~/.cache/drama-rs/drama-3
 
 ## Setup
 
+The original checkpoint is required for chat or FP8 experts. For speech with int4 experts, the converted
+checkpoint is sufficient. To embed the web studio, run `(cd ui && pnpm install && pnpm build)` before building the binary.
+
 ```bash
-# 1. weights: the prebuilt int4 build (no conversion needed), plus the original checkpoint for FP8 experts
+# 1. Download the weights
 hf download apiplant/drama-q4 --local-dir models/drama-3-q4
-hf download fishaudio/drama-3 --local-dir models/drama-3      # optional, 39 GB: higher quality, see below
+hf download fishaudio/drama-3 --local-dir models/drama-3      # required for chat or FP8 experts
 
 # 2. build (CUDA toolkit in /opt/cuda, or set CUDA_PATH; DRAMA_CUDA_ARCH defaults to sm_89,
 #    a comma-separated list such as sm_86,sm_89 builds for several GPUs; DRAMA_CUDA_NO_PTX=1 omits
@@ -530,8 +550,9 @@ such as `http://127.0.0.1:8080`. The UI connects automatically on startup, appli
 or when you leave the field, and retries failed connections in the background. No Connect action is required.
 The setting is saved in this browser and applies to chat,
 speech streaming, voices, transcription, capability checks and the API documentation link. Blank uses the current
-page's server; an optional trailing `/v1` is normalized automatically. Connection failures and disabled chat are
-shown separately. Chat requires starting the selected server with `--chat`.
+page's server, and an optional trailing `/v1` is normalized automatically. Connection failures and disabled chat are
+shown separately. Start this fork's server with `--chat` to enable chat. If a compatible server omits chat status
+from `/v1/info`, the studio checks `/openapi.json` for `POST /v1/chat/completions`.
 
 To run the UI on another port, use `(cd ui && pnpm dev)` or serve a production build of `ui/dist`, then choose
 the API URL in Connection settings. The API supports credential-free cross-origin GET/POST requests and OPTIONS
